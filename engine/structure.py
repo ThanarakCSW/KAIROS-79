@@ -1079,10 +1079,11 @@ def analyze_candlestick_behavior(
         zone_name = "EQUILIBRIUM"
         zone_th = f"กึ่งกลางกรอบราคา (Equilibrium {pos_pct:.0f}%)"
 
-    # Scan last 35 bars for comprehensive candlestick behavior, wick rejections, and multi-bar reversal patterns
+    # Scan historical completed bars (excluding the unclosed live bar) for finalized reversal and continuation patterns
     patterns: List[Dict[str, Any]] = []
     start_idx = max(2, len(bars) - 35)
-    for i in range(start_idx, len(bars)):
+    scan_limit = len(bars) - 1 if len(bars) >= 4 else len(bars)
+    for i in range(start_idx, scan_limit):
         prev2 = bars[i - 2]
         prev = bars[i - 1]
         curr = bars[i]
@@ -1419,7 +1420,7 @@ def analyze_candlestick_behavior(
 
     fresh_3 = [
         p for p in patterns
-        if (last_idx - int(p.get("index", 0))) <= 2 and _is_pattern_still_valid(p)
+        if (last_idx - int(p.get("index", 0))) <= 3 and _is_pattern_still_valid(p)
     ]
     live_signal: Dict[str, Any] = {
         "has_signal": False,
@@ -2344,28 +2345,129 @@ def analyze_structure(
     }
 
 
+def _inspect_tf_wick_and_regime(
+    tf: str,
+    tf_bars: List[Dict[str, Any]],
+    st: Dict[str, Any],
+    ref_price: float,
+) -> Dict[str, Any]:
+    """Extract latest-2-bar wick rejections and sideway/breakout regime for a single timeframe."""
+    cb = st.get("candle_behavior") or {}
+    cb_live = cb.get("live_signal") or {}
+    tf_atr = max(1e-5, float(st.get("atr14") or 1.5))
+    if ref_price > 500.0 and ref_price < 10000.0:  # Gold
+        min_abs_wick = max(2.20, 0.45 * tf_atr)
+    elif ref_price >= 10000.0:  # BTC
+        min_abs_wick = max(35.0, 0.45 * tf_atr)
+    else:
+        min_abs_wick = max(0.55, 0.32 * tf_atr)
+
+    max_u_wick = 0.0
+    max_l_wick = 0.0
+    max_u_ratio = 0.0
+    max_l_ratio = 0.0
+    has_upper_rej = False
+    has_lower_rej = False
+
+    for b in tf_bars[-2:]:
+        bo, bh, bl, bc = float(b["o"]), float(b["h"]), float(b["l"]), float(b["c"])
+        rng = max(1e-5, bh - bl)
+        u_w = max(0.0, bh - max(bo, bc))
+        l_w = max(0.0, min(bo, bc) - bl)
+        u_r = round(u_w / rng, 3)
+        l_r = round(l_w / rng, 3)
+        if u_w > max_u_wick:
+            max_u_wick = u_w
+        if u_r > max_u_ratio:
+            max_u_ratio = u_r
+        if l_w > max_l_wick:
+            max_l_wick = l_w
+        if l_r > max_l_ratio:
+            max_l_ratio = l_r
+
+        # Only trigger wick rejection if current price is still in the vicinity of the rejection extreme
+        is_near_high = (bh - ref_price) <= max(3.50, 1.25 * tf_atr) if (ref_price > 500.0 and ref_price < 10000.0) else (ref_price <= bh)
+        is_near_low = (ref_price - bl) <= max(3.50, 1.25 * tf_atr) if (ref_price > 500.0 and ref_price < 10000.0) else (ref_price >= bl)
+
+        if u_r >= 0.35 and u_w >= min_abs_wick and u_w > l_w * 1.15 and is_near_high:
+            has_upper_rej = True
+        if l_r >= 0.35 and l_w >= min_abs_wick and l_w > u_w * 1.15 and is_near_low:
+            has_lower_rej = True
+
+    sig_bias = str(cb_live.get("signal_bias") or "").upper()
+    sig_cat = str(cb_live.get("category") or "").upper()
+    sig_str = int(cb_live.get("strength") or 0)
+    if cb_live.get("has_signal") and sig_cat in ("WICK_REJECTION", "REVERSAL") and sig_str >= 75:
+        if sig_bias == "BEARISH":
+            has_upper_rej = True
+        elif sig_bias == "BULLISH":
+            has_lower_rej = True
+
+    vf = st.get("volume_flow") or {}
+    tr_info = st.get("trend") or {}
+    tr_reg = str(tr_info.get("regime") or "").upper()
+    bias = str(tr_info.get("bias") or "NEUTRAL").upper()
+    ema_al = str(tr_info.get("ema_alignment") or "").upper()
+    flow_st = str(vf.get("flow_state") or "").upper()
+    rng_exp = float(vf.get("range_expansion_ratio") if vf.get("range_expansion_ratio") is not None else 1.0)
+    rvol_tf = float(vf.get("rvol") or 1.0)
+
+    is_tf_sideway = bool(
+        "RANGING" in tr_reg
+        or "SIDEWAY" in tr_reg
+        or bias in ("NEUTRAL", "CHOP", "SIDEWAY")
+        or ema_al == "MIXED"
+        or "CONSOLIDATION" in flow_st
+        or rng_exp < 0.75
+    )
+    is_tf_breakout = bool(
+        (
+            "STRONG TREND" in tr_reg
+            or "EXPANSION" in flow_st
+            or (rvol_tf >= 1.18 and rng_exp >= 1.12)
+        )
+        and not is_tf_sideway
+        and bias in ("BULLISH", "BEARISH")
+    )
+
+    return {
+        "cb_live": cb_live,
+        "upper_wick_usd": round(max_u_wick, 2),
+        "upper_wick_ratio": round(max_u_ratio, 2),
+        "lower_wick_usd": round(max_l_wick, 2),
+        "lower_wick_ratio": round(max_l_ratio, 2),
+        "has_upper_wick_rejection": has_upper_rej,
+        "has_lower_wick_rejection": has_lower_rej,
+        "is_sideway": is_tf_sideway,
+        "is_breakout": is_tf_breakout,
+        "ema_alignment": ema_al,
+        "rvol": round(rvol_tf, 2),
+        "range_expansion_ratio": round(rng_exp, 2),
+    }
+
+
 def analyze_multi_timeframe(
     mtf_bars_by_tf: Dict[str, List[Dict[str, Any]]],
     primary_tf: str = "M5",
     current_price: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Analyze M5, M15, H1, and H4 simultaneously to extract Multi-Timeframe trend alignment and cross-TF S/R zones."""
-    tf_order = ["M5", "M15", "H1", "H4"]
-    tf_weights = {"M1": 0.5, "M5": 1, "M15": 2, "H1": 3, "H4": 4}
+    """Analyze M1, M5, M15, M30, H1, and H4 simultaneously to extract Multi-Timeframe trend alignment, wick rejections, regime, and cross-TF S/R zones."""
+    tf_order = ["M1", "M5", "M15", "M30", "H1", "H4"]
+    tf_weights = {"M1": 0.5, "M5": 1, "M15": 2, "M30": 2.5, "H1": 3, "H4": 4}
     primary_tf = primary_tf.upper()
 
     timeframes_summary: Dict[str, Dict[str, Any]] = {}
     all_htf_zones: List[Dict[str, Any]] = []
-    bull_weight = 0
-    bear_weight = 0
-    total_weight = 0
+    bull_weight = 0.0
+    bear_weight = 0.0
+    total_weight = 0.0
 
     for tf in tf_order:
         tf_bars = mtf_bars_by_tf.get(tf) or []
         if not tf_bars:
             continue
         st = analyze_structure(tf_bars, timeframe=tf)
-        ref_price = current_price if current_price is not None else st["current_price"]
+        ref_price = float(current_price if current_price is not None else st["current_price"])
         bias = st["trend"]["bias"]
         w = tf_weights.get(tf, 1)
         total_weight += w
@@ -2376,6 +2478,7 @@ def analyze_multi_timeframe(
 
         cb = st.get("candle_behavior") or {}
         dr = cb.get("dealing_range") or {}
+        tf_meta = _inspect_tf_wick_and_regime(tf, tf_bars, st, ref_price)
 
         timeframes_summary[tf] = {
             "timeframe": tf,
@@ -2391,6 +2494,19 @@ def analyze_multi_timeframe(
             "dealing_zone": dr.get("zone", "EQUILIBRIUM"),
             "nearest_support": st["nearest_support"],
             "nearest_resistance": st["nearest_resistance"],
+            "live_candle_signal": tf_meta["cb_live"],
+            "upper_wick_usd": tf_meta["upper_wick_usd"],
+            "upper_wick_ratio": tf_meta["upper_wick_ratio"],
+            "lower_wick_usd": tf_meta["lower_wick_usd"],
+            "lower_wick_ratio": tf_meta["lower_wick_ratio"],
+            "has_upper_wick_rejection": tf_meta["has_upper_wick_rejection"],
+            "has_lower_wick_rejection": tf_meta["has_lower_wick_rejection"],
+            "active_chart_pattern": st.get("active_chart_pattern"),
+            "is_sideway": tf_meta["is_sideway"],
+            "is_breakout": tf_meta["is_breakout"],
+            "ema_alignment": tf_meta["ema_alignment"],
+            "rvol": tf_meta["rvol"],
+            "range_expansion_ratio": tf_meta["range_expansion_ratio"],
         }
 
         # Collect S/R zones from every timeframe, tagging with timeframe & weight
@@ -2426,7 +2542,7 @@ def analyze_multi_timeframe(
         if z1["is_mtf_confluence"]:
             z1["strength"] = min(100, z1["strength"] + 15)
 
-    # Sort HTF zones: prioritize higher timeframes (H4/H1/M15/M5) and close proximity
+    # Sort HTF zones: prioritize higher timeframes (H4/H1/M30/M15/M5) and close proximity
     primary_weight = tf_weights.get(primary_tf, 0.5 if primary_tf == "M1" else 1)
     htf_zones = [
         z for z in all_htf_zones if tf_weights.get(z["timeframe"], 1) >= primary_weight
@@ -2452,32 +2568,94 @@ def analyze_multi_timeframe(
     nearest_htf_support = htf_supports[0] if htf_supports else None
     nearest_htf_resistance = htf_resistances[0] if htf_resistances else None
 
-    # Overall MTF Alignment score & verdict
-    if bull_weight >= 7:
+    # Overall MTF Alignment score & verdict (proportional to active TF weights)
+    strong_thresh = max(7.0, 0.70 * total_weight) if total_weight > 0 else 7.0
+    if bull_weight >= strong_thresh:
         overall_bias = "BULLISH"
         alignment_status = "STRONG_BULLISH_ALIGNMENT"
-        alignment_score = int(round((bull_weight / max(1, total_weight)) * 100))
-        summary_th = "เทรนด์ใหญ่ (H4/H1/M15) สอดคล้องกันเป็นขาขึ้นชัดเจน (เน้นย่อ BUY ตามเทรนด์ใหญ่)"
-    elif bear_weight >= 7:
+        alignment_score = int(round((bull_weight / max(1.0, total_weight)) * 100))
+        summary_th = "เทรนด์ใหญ่ (H4/H1/M30/M15) สอดคล้องกันเป็นขาขึ้นชัดเจน (เน้นย่อ BUY ตามเทรนด์ใหญ่)"
+    elif bear_weight >= strong_thresh:
         overall_bias = "BEARISH"
         alignment_status = "STRONG_BEARISH_ALIGNMENT"
-        alignment_score = int(round((bear_weight / max(1, total_weight)) * 100))
-        summary_th = "เทรนด์ใหญ่ (H4/H1/M15) สอดคล้องกันเป็นขาลงชัดเจน (เน้นเด้ง SELL ตามเทรนด์ใหญ่)"
+        alignment_score = int(round((bear_weight / max(1.0, total_weight)) * 100))
+        summary_th = "เทรนด์ใหญ่ (H4/H1/M30/M15) สอดคล้องกันเป็นขาลงชัดเจน (เน้นเด้ง SELL ตามเทรนด์ใหญ่)"
     elif bull_weight > bear_weight:
         overall_bias = "BULLISH"
         alignment_status = "MODERATE_BULLISH"
-        alignment_score = int(round((bull_weight / max(1, total_weight)) * 100))
+        alignment_score = int(round((bull_weight / max(1.0, total_weight)) * 100))
         summary_th = "ภาพรวมเอนเอียงฝั่งขาขึ้น แต่มีบาง Timeframe พักตัว/ย่อตัว"
     elif bear_weight > bull_weight:
         overall_bias = "BEARISH"
         alignment_status = "MODERATE_BEARISH"
-        alignment_score = int(round((bear_weight / max(1, total_weight)) * 100))
+        alignment_score = int(round((bear_weight / max(1.0, total_weight)) * 100))
         summary_th = "ภาพรวมเอนเอียงฝั่งขาลง แต่มีบาง Timeframe เด้งพักตัว"
     else:
         overall_bias = "NEUTRAL"
         alignment_status = "MIXED_CONFLICT"
         alignment_score = 50
         summary_th = "Timeframe ใหญ่และเล็กขัดแย้งกัน (ตลาดเลือกทาง/ไซด์เวย์ ควรรอเข้าเฉพาะโซน MTF Confluence)"
+
+    # MTF Candlestick & Wick Rejection Synthesis (M5/M15/M30/H1)
+    watch_tfs = ("M5", "M15", "M30", "H1")
+    bearish_wick_tfs = [t for t in watch_tfs if timeframes_summary.get(t, {}).get("has_upper_wick_rejection")]
+    bullish_wick_tfs = [t for t in watch_tfs if timeframes_summary.get(t, {}).get("has_lower_wick_rejection")]
+    buy_wick_details = [
+        f"{t} (ไส้บน ${timeframes_summary[t]['upper_wick_usd']:.2f} / {int(timeframes_summary[t]['upper_wick_ratio'] * 100)}%)"
+        for t in bearish_wick_tfs
+    ]
+    sell_wick_details = [
+        f"{t} (ไส้ล่าง ${timeframes_summary[t]['lower_wick_usd']:.2f} / {int(timeframes_summary[t]['lower_wick_ratio'] * 100)}%)"
+        for t in bullish_wick_tfs
+    ]
+    # Meaningful multi-TF wick veto requires either:
+    # 1) At least 2 timeframes showing rejection, OR
+    # 2) A major higher timeframe (M30/H1) with a dominant rejection wick (ratio >= 45%)
+    major_bear_wick = any(
+        t in ("M30", "H1") and timeframes_summary.get(t, {}).get("upper_wick_ratio", 0) >= 0.45
+        for t in bearish_wick_tfs
+    )
+    major_bull_wick = any(
+        t in ("M30", "H1") and timeframes_summary.get(t, {}).get("lower_wick_ratio", 0) >= 0.45
+        for t in bullish_wick_tfs
+    )
+    block_buy = (len(bearish_wick_tfs) >= 2) or major_bear_wick
+    block_sell = (len(bullish_wick_tfs) >= 2) or major_bull_wick
+
+    mtf_wick_rejection = {
+        "bearish_wick_tfs": bearish_wick_tfs,
+        "bullish_wick_tfs": bullish_wick_tfs,
+        "block_buy_by_htf_wick": block_buy,
+        "block_sell_by_htf_wick": block_sell,
+        "block_buy_reason_th": (
+            "⛔ บล็อก BUY จากไส้เทียน MTF: พบแท่งเทียนทิ้งไส้บนยาวปฏิเสธราคาขึ้นใน " + ", ".join(buy_wick_details)
+            if block_buy
+            else ""
+        ),
+        "block_sell_reason_th": (
+            "⛔ บล็อก SELL จากไส้เทียน MTF: พบแท่งเทียนทิ้งไส้ล่างยาวปฏิเสธราคาลงใน " + ", ".join(sell_wick_details)
+            if block_sell
+            else ""
+        ),
+    }
+
+    # MTF Sideway & Breakout Synthesis (M5/M15/M30/H1)
+    core_tfs = [t for t in ("M5", "M15", "M30") if t in timeframes_summary]
+    sideway_tfs = [t for t in watch_tfs if timeframes_summary.get(t, {}).get("is_sideway")]
+    breakout_tfs = [t for t in watch_tfs if timeframes_summary.get(t, {}).get("is_breakout")]
+    core_sw_cnt = sum(1 for t in core_tfs if timeframes_summary[t]["is_sideway"])
+    is_mtf_sideway = bool(
+        core_tfs
+        and core_sw_cnt >= max(1, (len(core_tfs) + 1) // 2)
+        and ("H1" not in breakout_tfs)
+    )
+    is_mtf_breakout = bool(len(breakout_tfs) >= 1 and not is_mtf_sideway and overall_bias in ("BULLISH", "BEARISH"))
+    mtf_regime = {
+        "sideway_tfs": sideway_tfs,
+        "breakout_tfs": breakout_tfs,
+        "is_mtf_sideway": is_mtf_sideway,
+        "is_mtf_breakout": is_mtf_breakout,
+    }
 
     return {
         "primary_timeframe": primary_tf,
@@ -2489,6 +2667,8 @@ def analyze_multi_timeframe(
         "htf_sr_zones": deduped_zones[:10],
         "nearest_htf_support": nearest_htf_support,
         "nearest_htf_resistance": nearest_htf_resistance,
+        "mtf_wick_rejection": mtf_wick_rejection,
+        "mtf_regime": mtf_regime,
     }
 
 

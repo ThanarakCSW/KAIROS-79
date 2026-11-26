@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&family=Noto+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/style.css?v=3.0" />
+  <link rel="stylesheet" href="/style.css?v=3.6" />
 </head>
 <body>
   <!-- Clean & Minimal Top Command Bar -->
@@ -43,51 +43,99 @@
 
   <!-- Main Autonomous MT5 Order Monitor Dashboard -->
   <main class="auto-monitor-workspace">
-    <!-- TOP COMMAND HUB: 3 Dedicated Overview & Control Cards -->
+    <!-- TOP COMMAND HUB: 1 Row, 3 Balanced Columns (Col 1 splits vertically: Half-Height Balance + AI Status) -->
     <section class="command-hub-section">
-      <div class="command-hub-grid">
-        <!-- HUB CARD 1: Account Balance & MT5 Connection Status -->
-        <div class="hub-card hub-card-account" id="cardAccountConn">
-          <div class="hub-card-head">
-            <div class="hub-title-wrap">
-              <span class="hub-icon">🏦</span>
-              <span class="hub-title">ยอดเงินพอร์ต &amp; การเชื่อมต่อ MT5</span>
+      <div class="command-hub-grid command-hub-3col-stacked">
+        <!-- COLUMN 1: Stacked Half-Height Account Card (Top) + Compact AI Status Card (Bottom) -->
+        <div class="hub-col-stack">
+          <!-- HUB CARD 1A (Half Height): Account Balance & MT5 Connection Status -->
+          <div class="hub-card hub-card-account hub-card-half" id="cardAccountConn">
+            <div class="hub-card-head">
+              <div class="hub-title-wrap">
+                <span class="hub-icon">🏦</span>
+                <span class="hub-title">ยอดเงินพอร์ต &amp; การเชื่อมต่อ MT5</span>
+              </div>
+              <span id="hubConnBadge" class="conn-pill conn-offline">
+                <i class="conn-led-dot"></i>
+                <span id="hubConnText">รอเชื่อมต่อ EA</span>
+              </span>
             </div>
-            <span id="hubConnBadge" class="conn-pill conn-offline">
-              <i class="conn-led-dot"></i>
-              <span id="hubConnText">รอเชื่อมต่อ EA</span>
-            </span>
+
+            <div class="hub-balance-half-row">
+              <div class="balance-main-col">
+                <span class="balance-kicker">BALANCE (MT5)</span>
+                <div id="hubBalanceVal" class="hub-big-val hub-bal-half-val mono">$0.00</div>
+              </div>
+              <div class="balance-sub-half">
+                <div class="mini-stat-box">
+                  <span class="mini-stat-lbl">Equity</span>
+                  <strong id="hubEquityVal" class="mini-stat-val mono">$0.00</strong>
+                </div>
+                <div class="mini-stat-box">
+                  <span class="mini-stat-lbl">Free Margin</span>
+                  <strong id="hubFreeMarginVal" class="mini-stat-val mono">$0.00</strong>
+                </div>
+              </div>
+            </div>
+
+            <div class="hub-meta-footer hub-meta-half">
+              <div class="hub-meta-lines">
+                <div id="hubBrokerInfo" class="hub-meta-line">Broker: รอซิงค์ MT5...</div>
+                <div id="hubSpreadOffset" class="hub-meta-line mono">Spread: — • EA v—</div>
+              </div>
+              <button type="button" id="btnReloadSync" class="btn-hub-subtle" title="ซิงค์สถานะพอร์ตและออเดอร์กับ MT5 ทันที">
+                🔄 ซิงค์
+              </button>
+            </div>
           </div>
 
-          <div class="hub-balance-hero">
-            <div class="balance-main-col">
-              <span class="balance-kicker">BALANCE (MT5)</span>
-              <div id="hubBalanceVal" class="hub-big-val mono">$0.00</div>
-            </div>
-            <div class="balance-sub-stats">
-              <div class="mini-stat-box">
-                <span class="mini-stat-lbl">Equity</span>
-                <strong id="hubEquityVal" class="mini-stat-val mono">$0.00</strong>
+          <!-- HUB CARD 1B (Half Height): Compact AI & Analysis Status Lights -->
+          <div class="hub-card hub-card-status hub-card-half" id="cardStatusHub">
+            <div class="hub-card-head">
+              <div class="hub-title-wrap">
+                <span class="hub-icon">🛰️</span>
+                <span class="hub-title">สถานะระบบ AI &amp; ปรับจูน</span>
               </div>
-              <div class="mini-stat-box">
-                <span class="mini-stat-lbl">Free Margin</span>
-                <strong id="hubFreeMarginVal" class="mini-stat-val mono">$0.00</strong>
-              </div>
+              <span class="meta-tag-mini">Local ML • 0 API Cost</span>
             </div>
-          </div>
 
-          <div class="hub-meta-footer">
-            <div class="hub-meta-lines">
-              <div id="hubBrokerInfo" class="hub-meta-line">Broker: รอการซิงค์จาก MT5...</div>
-              <div id="hubSpreadOffset" class="hub-meta-line mono">Spread: — • Offset: — • EA v—</div>
+            <div class="led-status-grid-2x2">
+              <div class="led-indicator-chip" id="ledWrapGemini" title="สถานะการทำงานของระบบวิเคราะห์โดย Google Gemini AI">
+                <span class="status-led led-idle" id="ledGemini"></span>
+                <div class="led-texts">
+                  <span class="led-name">🧠 Gemini AI</span>
+                  <span class="led-sub" id="ledGeminiText">กำลังตรวจสอบ...</span>
+                </div>
+              </div>
+
+              <div class="led-indicator-chip" id="ledWrapSim" title="สถานะการทำงานของระบบจำลองกราฟ Monte Carlo">
+                <span class="status-led led-idle" id="ledSim"></span>
+                <div class="led-texts">
+                  <span class="led-name">🎲 จำลองกราฟ</span>
+                  <span class="led-sub" id="ledSimText">กำลังคำนวณ...</span>
+                </div>
+              </div>
+
+              <div class="led-indicator-chip" id="ledWrapAiMem" title="โมเดล AI เรียนรู้ลักษณะการเข้าไม้ (รันฟรีบนเครื่อง 100% ไม่กินโควต้า API)">
+                <span class="status-led led-cyan" id="ledAiMem"></span>
+                <div class="led-texts">
+                  <span class="led-name">🤖 AI เรียนรู้ไม้</span>
+                  <span class="led-sub" id="ledAiMemText">เทรน 0 ไม้ • 0%</span>
+                </div>
+              </div>
+
+              <div class="led-indicator-chip" id="ledWrapAdaptive" title="ระบบวิเคราะห์ปรับปรุงกลยุทธ์เบื้องหลังเมื่อแพ้ติดกัน 3+ ไม้ (รันฟรีบนเครื่อง)">
+                <span class="status-led led-green" id="ledAdaptive"></span>
+                <div class="led-texts">
+                  <span class="led-name">🧬 ปรับจูนเบื้องหลัง</span>
+                  <span class="led-sub" id="ledAdaptiveText">ปกติ 100% (0/3)</span>
+                </div>
+              </div>
             </div>
-            <button type="button" id="btnReloadSync" class="btn-hub-subtle" title="ซิงค์สถานะพอร์ตและออเดอร์กับ MT5 ทันที">
-              🔄 ซิงค์ MT5
-            </button>
           </div>
         </div>
 
-        <!-- HUB CARD 2: Daily PnL, Profit Target & Portfolio Loss Settings -->
+        <!-- COLUMN 2 (HUB CARD 2): Daily PnL, Profit Target & Portfolio Loss Settings -->
         <div class="hub-card hub-card-pnl" id="cardDailyPnlTarget">
           <div class="hub-card-head">
             <div class="hub-title-wrap">
@@ -138,7 +186,7 @@
           </div>
         </div>
 
-        <!-- HUB CARD 3: System Controls, Dual Live Scanners & AI/Simulation Status Lights -->
+        <!-- COLUMN 3 (HUB CARD 3): System Controls, Market Regime (Sideway LED) & Dual Live Scanners -->
         <div class="hub-card hub-card-control" id="cardControlHub">
           <div class="hub-card-head">
             <div class="hub-title-wrap">
@@ -155,7 +203,7 @@
             </div>
           </div>
 
-          <!-- Unified Control Switches (No Trading Mode Selector — SMC + Rapid Run Together) -->
+          <!-- Unified Control Switches -->
           <div class="control-switches-row">
             <div class="ctrl-switch-box" title="เปิด/ปิดการส่งคำสั่งเข้า MetaTrader 5 อัตโนมัติ">
               <div class="ctrl-switch-meta">
@@ -186,13 +234,15 @@
             </div>
           </div>
 
-          <!-- Live Sideway Guard Status Banner (shown when Sideway Pause / Continue Override is active) -->
-          <div id="hubSidewayStatusBar" class="hub-sideway-bar hidden">
-            <div class="hub-sideway-info">
-              <span id="hubSidewayIcon" class="hub-sideway-icon">⏸️</span>
-              <span id="hubSidewayText" class="hub-sideway-text">เฝ้ารอกราฟหลุดกรอบ Sideway — จะกลับมาออกไม้อัตโนมัติเมื่อเข้าเทรนด์</span>
+          <!-- Market Regime LED Bar (Replaces old Sideway banner — RED + "Sideway" when Sideway, GREEN + "Trending" when normal) -->
+          <div class="led-indicator-chip led-chip-regime" id="ledWrapSideway" title="สถานะสภาวะตลาดปัจจุบัน (สีแดง = Sideway / สีเขียว = Trending)">
+            <span class="status-led led-green" id="ledSideway"></span>
+            <div class="led-texts">
+              <span class="led-name" id="ledSidewayTitle">📈 สภาวะตลาด: Trending</span>
+              <span class="led-sub" id="ledSidewayText">กราฟเคลื่อนไหวเป็นเทรนด์ปกติ</span>
             </div>
-            <button type="button" id="btnHubSidewayAction" class="btn-sideway-quick">▶️ เปิดออกไม้ต่อ</button>
+            <span id="hubRegimePill" class="regime-mini-pill pill-trend">Trending</span>
+            <button type="button" id="btnLedSidewayQuick" class="btn-led-mini hidden" title="สลับอนุญาตเทรดหรือหยุดรอจังหวะ Sideway">▶️ เปิดต่อ</button>
           </div>
 
           <!-- Live Dual-Engine Scanning Radar Indicators -->
@@ -228,25 +278,6 @@
               <div class="scanner-desc" id="rapidScanText">กำลังสแกนโมเมนตัมสเกลป์ความเร็วสูง M1...</div>
               <div class="scanner-beam-track">
                 <div class="scanner-beam-bar beam-rapid"></div>
-              </div>
-            </div>
-          </div>
-
-          <!-- LED Status Lights: Gemini AI & Chart Simulation (Monte Carlo) -->
-          <div class="led-status-strip">
-            <div class="led-indicator-chip" id="ledWrapGemini" title="สถานะการทำงานของระบบวิเคราะห์โดย Google Gemini AI">
-              <span class="status-led led-idle" id="ledGemini"></span>
-              <div class="led-texts">
-                <span class="led-name">🧠 Gemini AI</span>
-                <span class="led-sub" id="ledGeminiText">กำลังตรวจสอบ...</span>
-              </div>
-            </div>
-
-            <div class="led-indicator-chip" id="ledWrapSim" title="สถานะการทำงานของระบบจำลองกราฟ Monte Carlo">
-              <span class="status-led led-idle" id="ledSim"></span>
-              <div class="led-texts">
-                <span class="led-name">🎲 จำลองกราฟ</span>
-                <span class="led-sub" id="ledSimText">กำลังคำนวณ...</span>
               </div>
             </div>
           </div>
@@ -351,8 +382,12 @@
           </div>
 
           <!-- History Filter Bar (กรองตามวันที่, หมวดหมู่, กำไร/ขาดทุน) -->
-          <div class="history-filter-panel">
-            <div class="filter-controls-row">
+          <div class="history-filter-panel" id="historyFilterPanel">
+            <button type="button" id="btnToggleMobFilters" class="btn-mob-filter-toggle">
+              <span>🔍 ตัวกรองประวัติ (วันที่ / หมวดหมู่ / ผลลัพธ์)</span>
+              <span class="mob-filter-chev">▾</span>
+            </button>
+            <div class="filter-controls-row" id="historyFilterControls">
               <div class="filter-group">
                 <label for="filterHistoryDate" class="filter-label">📅 วันที่:</label>
                 <select id="filterHistoryDate" class="filter-select">
@@ -408,8 +443,17 @@
       </div>
     </div>
 
-    <!-- 4. Deep Loss Pattern Learning & Background Adaptive Analyzer -->
-    <section class="orders-section learning-section">
+    <!-- 4. Collapsible Deep Details Drawer (Compact by default — live summary shown in Top Card 4) -->
+    <details class="learning-details-drawer" id="learningDetailsDrawer">
+      <summary class="learning-drawer-summary">
+        <div class="drawer-sum-left">
+          <span>📂</span>
+          <strong>รายละเอียดเชิงลึก: โมเดล AI เรียนรู้ลักษณะไม้ &amp; ระบบปรับจูนเบื้องหลัง</strong>
+          <span class="drawer-sum-hint">(ย่อไว้เพื่อความกระชับ — คลิกเพื่อเปิดดูตารางรูปแบบที่เรียนรู้และปุ่มรีเซ็ต AI Memory)</span>
+        </div>
+        <span class="drawer-chevron">▾</span>
+      </summary>
+      <section class="orders-section learning-section">
       <div class="section-header">
         <div class="section-title-group">
           <h2>🧠 ระบบวิเคราะห์ปรับปรุงกลยุทธ์เบื้องหลัง &amp; จดจำรูปแบบ (Background Adaptive Analyzer)</h2>
@@ -523,6 +567,7 @@
         </div>
       </div>
     </section>
+    </details>
   </main>
 
   <!-- Minimal Settings Modal (For Portfolio Equity, Base Risk %, and Background Gemini Key) -->
@@ -618,6 +663,50 @@
           <input type="password" id="cfgGeminiKey" placeholder="AIzaSy... (เว้นว่างไว้หากใช้คีย์เดิมที่บันทึกแล้ว)" />
           <small>ทรัพยากร AI ถูกปรับให้ใช้เฉพาะการตัดสินใจเข้าออเดอร์อย่างประหยัดและแม่นยำสูงสุด</small>
         </label>
+
+        <!-- Section: Telegram Notifications & Tailscale Remote Access -->
+        <div class="settings-section-divider">
+          <span>📲 การแจ้งเตือน Telegram &amp; การเชื่อมต่อภายนอก (Tailscale)</span>
+        </div>
+
+        <div class="settings-switches-group">
+          <div class="settings-switch-card">
+            <div class="switch-card-texts">
+              <div class="switch-card-title">📲 เปิดการแจ้งเตือนผ่าน Telegram Bot</div>
+              <div class="switch-card-desc">แจ้งเตือนทุกการเปิด/ปิดออเดอร์, ล็อก SL กันทุน, สลับโหมด Auto/Rapid, ติดคูลดาวน์, ตลาดไซด์เวย์/เทรนด์, ถึงเป้ากำไร และเตือน MT5 หลุด</div>
+            </div>
+            <label class="modern-toggle-switch switch-large" for="cfgTelegramEnabled">
+              <input type="checkbox" id="cfgTelegramEnabled" />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <label>
+            <span>🤖 Telegram Bot Token</span>
+            <input type="password" id="cfgTelegramBotToken" placeholder="123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ" autocomplete="off" />
+            <small>สร้างผ่าน @BotFather บน Telegram ส่งคำสั่ง /newbot</small>
+          </label>
+          <label>
+            <span>💬 Telegram Chat ID</span>
+            <input type="text" id="cfgTelegramChatId" placeholder="เช่น 123456789 หรือ -100xxxxxxxxx" />
+            <small>หา Chat ID ของท่านได้จากบอท @userinfobot บน Telegram</small>
+          </label>
+        </div>
+
+        <div class="tailscale-info-card">
+          <div class="ts-info-head">
+            <span class="ts-title">🌐 เชื่อมต่อแดชบอร์ดจากภายนอกผ่าน Tailscale:</span>
+            <span class="badge-ts-online">🟢 Active (100.124.138.72)</span>
+          </div>
+          <div class="ts-url-row">
+            <input type="text" id="cfgTailscaleUrl" value="http://100.124.138.72:8000/" readonly />
+            <button type="button" id="btnCopyTailscaleUrl" class="btn-sm-outline" title="คัดลอก URL สำหรับเปิดบน iPhone/มือถือ">📋 คัดลอก</button>
+            <button type="button" id="btnTestTelegram" class="btn-sm-primary" title="ทดสอบส่งข้อความเข้า Telegram ทันที">📲 ทดสอบส่ง</button>
+          </div>
+          <small class="ts-hint">ท่านสามารถเปิด URL นี้บน iPhone หรือคอมพิวเตอร์เครื่องอื่นที่ต่อ Tailscale เพื่อดูแดชบอร์ดและคุมพอร์ตได้ทุกที่</small>
+        </div>
 
         <div class="modal-actions">
           <button type="button" id="btnCancelSettings" class="btn-outline">ปิด</button>
@@ -767,8 +856,30 @@
     </div>
   </div>
 
+  <!-- Mobile App-Style Fixed Bottom Navigation Bar (Visible ONLY on Mobile <= 768px) -->
+  <nav id="mobileBottomNav" class="mobile-bottom-nav" aria-label="เมนูหลักมือถือ">
+    <button type="button" class="mob-nav-btn is-active" data-mob-tab="overview">
+      <span class="mob-nav-icon">📊</span>
+      <span class="mob-nav-label">ภาพรวม</span>
+    </button>
+    <button type="button" class="mob-nav-btn" data-mob-tab="control">
+      <span class="mob-nav-icon">🎛️</span>
+      <span class="mob-nav-label">ควบคุม</span>
+      <span id="mobSidewayDot" class="mob-nav-dot hidden"></span>
+    </button>
+    <button type="button" class="mob-nav-btn" data-mob-tab="orders">
+      <span class="mob-nav-icon">📌</span>
+      <span class="mob-nav-label">ออเดอร์</span>
+      <span id="mobOrdersBadge" class="mob-nav-badge hidden">0</span>
+    </button>
+    <button type="button" class="mob-nav-btn" data-mob-tab="history">
+      <span class="mob-nav-icon">🏁</span>
+      <span class="mob-nav-label">ประวัติ</span>
+    </button>
+  </nav>
+
   <div id="toast" class="toast hidden">บันทึกสำเร็จ!</div>
   <script>window.CURRENT_SYMBOL = "XAUUSD";</script>
-  <script src="/app.js?v=2.9"></script>
+  <script src="/app.js?v=3.7"></script>
 </body>
 </html>

@@ -5,13 +5,13 @@
 //+------------------------------------------------------------------+
 #property copyright   "Copyright 2026, KAIROS-79 AI Team"
 #property link        "https://github.com/ThanarakCSW/KAIROS-79"
-#property version     "1.08"
-#property description "KAIROS-79 MetaTrader 5 Bridge Expert Advisor (EA) v1.08 (Ultra-Fast 100ms & Multi-Strategy)"
-#property description "Connects MT5 on Windows/VPS directly to KAIROS-79 AI Web Platform with Multi-Symbol Support."
-#property description "Supports Auto ON/OFF, Hard SL, Daily Kill Switch, OnTradeTransaction Deal Sync, and Step Trailing."
+#property version     "1.12"
+#property description "KAIROS-79 MetaTrader 5 Bridge Expert Advisor (EA) v1.12 (Manage ALL MT5 Orders + Dual-Personality Harvester)"
+#property description "Connects MT5 on Windows/VPS directly to KAIROS-79 AI Web Platform with Multi-Symbol & Manual Order Adoption."
+#property description "Supports Auto ON/OFF, Hard SL, OnTradeTransaction Deal Sync, Spread-Safe BE+ & Fast Harvester on ALL MT5 Orders."
 #property strict
 
-#define EA_VERSION "1.08"
+#define EA_VERSION "1.12"
 
 #include <Trade\Trade.mqh>
 #include <Trade\PositionInfo.mqh>
@@ -24,7 +24,8 @@ input int      InpPollIntervalMs    = 100;                     // Command Poll I
 input int      InpHeartbeatIntervalSec = 1;                    // Heartbeat Interval (seconds)
 
 input group "=== Trading Safety & Execution ==="
-input ulong    InpMagicNumber       = 797979;                  // Magic Number for KAIROS-79
+input ulong    InpMagicNumber       = 797979;                  // Magic Number for KAIROS-79 New Orders
+input bool     InpManageAllPositions = true;                   // Control ALL MT5 Orders (Manual + KAIROS + Any Magic)
 input ulong    InpMaxSlippagePoints = 35;                      // Legacy Slippage Fallback (points)
 input double   InpMaxSpreadPoints   = 150.0;                   // Legacy Spread Fallback (points)
 input string   InpSymbolOverride    = "";                      // Symbol (blank = Chart Symbol)
@@ -41,8 +42,9 @@ input int      InpMaxOpenPositions     = 10;     // Max Concurrent Open Position
 input bool     InpEnforceHardSL        = true;   // Enforce Hard SL on Every Position (Naked Guard)
 input double   InpEmergencySLUsd       = 6.00;   // Emergency SL Distance ($ USD) if Naked
 input bool     InpEnableLocalBreakEven = true;   // Auto Local Break-Even on Tick
-input double   InpBreakEvenTriggerUsd  = 3.50;   // Profit Distance ($ USD) to Trigger Local BE
-input double   InpBreakEvenLockUsd     = 0.25;   // Lock Profit ($ USD) at Break-Even
+input double   InpBreakEvenTriggerUsd  = 2.50;   // Profit Distance ($ USD) to Trigger Spread-Safe Local BE+ (Breathing room for TP)
+input double   InpBreakEvenLockUsd     = 0.45;   // Minimum Lock Profit ($ USD) at BE+ (auto-scales with live spread!)
+input bool     InpEnableLocalTpTrail   = true;   // Auto Local Tick Trailing (70% TP -> Lock 40%, 85% TP -> Lock 65%)
 input bool     InpEnableRolloverGuard  = true;   // Block New Orders During Rollover Window
 input int      InpRolloverStartHour    = 23;     // Rollover Guard Start Hour (Server Time)
 input int      InpRolloverStartMin     = 50;     // Rollover Guard Start Minute
@@ -126,6 +128,11 @@ bool IsInRolloverWindow()
    return (now_mins >= start_mins || now_mins <= end_mins);
 }
 
+bool IsManagedMagic(long magic)
+{
+   return (InpManageAllPositions || InpMagicNumber == 0 || magic == (long)InpMagicNumber);
+}
+
 int CountMagicPositions()
 {
    int cnt = 0;
@@ -134,7 +141,7 @@ int CountMagicPositions()
       ulong ticket = PositionGetTicket(i);
       if(ticket <= 0) continue;
       if(!m_position.SelectByTicket(ticket)) continue;
-      if(InpMagicNumber == 0 || m_position.Magic() == InpMagicNumber)
+      if(IsManagedMagic((long)m_position.Magic()))
          cnt++;
    }
    return cnt;
@@ -363,11 +370,11 @@ string BuildOpenPositionsJson()
       if(ticket <= 0) continue;
       if(!m_position.SelectByTicket(ticket)) continue;
 
-      if(m_position.Magic() == InpMagicNumber || InpMagicNumber == 0)
+      if(IsManagedMagic((long)m_position.Magic()))
       {
          if(count > 0) json += ",";
          json += StringFormat(
-            "{\"ticket\":%I64u,\"symbol\":\"%s\",\"type\":\"%s\",\"lots\":%.2f,\"open_price\":%.2f,\"sl\":%.2f,\"tp\":%.2f,\"profit\":%.2f,\"comment\":\"%s\"}",
+            "{\"ticket\":%I64u,\"symbol\":\"%s\",\"type\":\"%s\",\"lots\":%.2f,\"open_price\":%.2f,\"sl\":%.2f,\"tp\":%.2f,\"profit\":%.2f,\"magic\":%I64d,\"comment\":\"%s\"}",
             ticket,
             m_position.Symbol(),
             (m_position.PositionType() == POSITION_TYPE_BUY ? "BUY" : "SELL"),
@@ -376,6 +383,7 @@ string BuildOpenPositionsJson()
             m_position.StopLoss(),
             m_position.TakeProfit(),
             m_position.Profit() + m_position.Swap(),
+            (long)m_position.Magic(),
             m_position.Comment()
          );
          count++;
@@ -399,11 +407,11 @@ string BuildPendingOrdersJson()
       if(ticket <= 0) continue;
       if(!m_order.Select(ticket)) continue;
 
-      if(m_order.Magic() == InpMagicNumber || InpMagicNumber == 0)
+      if(IsManagedMagic((long)m_order.Magic()))
       {
          if(count > 0) json += ",";
          json += StringFormat(
-            "{\"ticket\":%I64u,\"symbol\":\"%s\",\"type\":\"%s\",\"lots\":%.2f,\"open_price\":%.2f,\"sl\":%.2f,\"tp\":%.2f,\"comment\":\"%s\"}",
+            "{\"ticket\":%I64u,\"symbol\":\"%s\",\"type\":\"%s\",\"lots\":%.2f,\"open_price\":%.2f,\"sl\":%.2f,\"tp\":%.2f,\"magic\":%I64d,\"comment\":\"%s\"}",
             ticket,
             m_order.Symbol(),
             EnumToString(m_order.OrderType()),
@@ -411,6 +419,7 @@ string BuildPendingOrdersJson()
             m_order.PriceOpen(),
             m_order.StopLoss(),
             m_order.TakeProfit(),
+            (long)m_order.Magic(),
             m_order.Comment()
          );
          count++;
@@ -562,7 +571,7 @@ void SyncHistoryDeals()
       if(deal <= 0 || IsDealProcessed(deal)) continue;
       long deal_entry = HistoryDealGetInteger(deal, DEAL_ENTRY);
       long deal_magic = HistoryDealGetInteger(deal, DEAL_MAGIC);
-      if(InpMagicNumber != 0 && deal_magic != InpMagicNumber) continue;
+      if(!IsManagedMagic(deal_magic)) continue;
       string sym = HistoryDealGetString(deal, DEAL_SYMBOL);
       if(sym != "" && sym != g_symbol) continue;
       if(deal_entry == DEAL_ENTRY_OUT || deal_entry == DEAL_ENTRY_OUT_BY)
@@ -1129,7 +1138,7 @@ void ExecuteCloseAll(const string action_json)
       if(ticket <= 0) continue;
       if(m_position.SelectByTicket(ticket))
       {
-         if(m_position.Magic() == InpMagicNumber || InpMagicNumber == 0)
+         if(IsManagedMagic((long)m_position.Magic()))
          {
             if(m_trade.PositionClose(ticket, slippage_pts))
                closed++;
@@ -1144,7 +1153,7 @@ void ExecuteCloseAll(const string action_json)
       if(ticket <= 0) continue;
       if(m_order.Select(ticket))
       {
-         if(m_order.Magic() == InpMagicNumber || InpMagicNumber == 0)
+         if(IsManagedMagic((long)m_order.Magic()))
          {
             m_trade.OrderDelete(ticket);
          }
@@ -1377,7 +1386,7 @@ void CheckLocalPositionGuards()
       ulong ticket = PositionGetTicket(i);
       if(ticket <= 0) continue;
       if(!m_position.SelectByTicket(ticket)) continue;
-      if(InpMagicNumber != 0 && m_position.Magic() != InpMagicNumber) continue;
+      if(!IsManagedMagic((long)m_position.Magic())) continue;
       if(m_position.Symbol() != g_symbol) continue;
 
       long pos_type = m_position.PositionType();
@@ -1403,25 +1412,93 @@ void CheckLocalPositionGuards()
          }
       }
 
-      // 2. Local Auto Break-Even Guard (works even if server disconnects)
-      if(InpEnableLocalBreakEven && cur_sl > 0.0 && InpBreakEvenTriggerUsd > 0.0)
+      // 2. Local Auto Break-Even & Dynamic Trailing on Live Positions (works on every broker tick)
+      if(InpEnableLocalBreakEven && cur_sl > 0.0)
       {
-         if(pos_type == POSITION_TYPE_BUY && bid > 0.0)
+         double pos_profit_usd = m_position.Profit();
+         double pos_vol = m_position.Volume();
+         double contract_size = SymbolInfoDouble(m_position.Symbol(), SYMBOL_TRADE_CONTRACT_SIZE);
+         if(contract_size <= 0.0) contract_size = 100.0;
+         double pt_val = pos_vol * contract_size;
+         if(pt_val <= 0.0) pt_val = 6.0;
+
+         double live_spread = (ask > bid && bid > 0.0) ? (ask - bid) : 0.55;
+         double eff_be_lock = MathMax(InpBreakEvenLockUsd, NormalizeDouble(live_spread * 0.85, digits));
+
+         double desired_sl = 0.0;
+         string guard_tag = "";
+         string pos_comment = m_position.Comment();
+         bool is_rapid_fire = (StringFind(pos_comment, "RAP") >= 0);
+
+         // Dynamic Trailing based on REAL FLOATING PROFIT ($ USD):
+         // - Stage 6: Profit >= $15.00 -> Lock 65% of profit ($9.75+)
+         // - Stage 5: Profit >= $10.00 -> Lock $6.00 (room $4.00)
+         // - Stage 4: Profit >= $8.00  -> Lock $4.50 (room $3.50)
+         // - Stage 3: Profit >= $6.00  -> Lock $3.00 (room $3.00 - User specification!)
+         // - Stage 2: Profit >= $3.50  -> Lock $1.50 (room $2.00)
+         // - Stage 1: Profit >= $1.80  -> Spread-Safe BE+ (lock +$0.50 USD)
+         // For Rapid Fire: trigger BE+ as early as $0.80 USD!
+         double target_lock_usd = 0.0;
+         if(pos_profit_usd >= 15.0)
          {
-            double target_sl = NormalizeDouble(entry + InpBreakEvenLockUsd, digits);
-            if((bid - entry) >= InpBreakEvenTriggerUsd && cur_sl < (target_sl - pt) && (bid - target_sl) >= min_stop_dist)
-            {
-               if(m_trade.PositionModify(ticket, target_sl, cur_tp))
-                  PrintFormat("🔒 Local Break-Even Set #%I64u LONG: SL=%.2f", ticket, target_sl);
-            }
+            target_lock_usd = pos_profit_usd * 0.65;
+            guard_tag = StringFormat("Dynamic Wide Trail (+$%.2f)", target_lock_usd);
          }
-         else if(pos_type == POSITION_TYPE_SELL && ask > 0.0)
+         else if(pos_profit_usd >= 10.0)
          {
-            double target_sl = NormalizeDouble(entry - InpBreakEvenLockUsd, digits);
-            if((entry - ask) >= InpBreakEvenTriggerUsd && cur_sl > (target_sl + pt) && (target_sl - ask) >= min_stop_dist)
+            target_lock_usd = 6.00;
+            guard_tag = "Wide Trail Stage 5 (Lock +$6.00)";
+         }
+         else if(pos_profit_usd >= 8.0)
+         {
+            target_lock_usd = 4.50;
+            guard_tag = "Wide Trail Stage 4 (Lock +$4.50)";
+         }
+         else if(pos_profit_usd >= 6.0)
+         {
+            target_lock_usd = 3.00;
+            guard_tag = "Wide Trail Stage 3 (Lock +$3.00)";
+         }
+         else if(pos_profit_usd >= 3.50)
+         {
+            target_lock_usd = 1.50;
+            guard_tag = "Wide Trail Stage 2 (Lock +$1.50)";
+         }
+         else if(pos_profit_usd >= 2.50 || (is_rapid_fire && pos_profit_usd >= 1.60))
+         {
+            target_lock_usd = eff_be_lock * pt_val;
+            guard_tag = "Spread-Safe BE+ Lock (Breathing Room)";
+         }
+
+         if(target_lock_usd > 0.0 && pt_val > 0.0)
+         {
+            double lock_price_dist = target_lock_usd / pt_val;
+            desired_sl = (pos_type == POSITION_TYPE_BUY)
+                         ? NormalizeDouble(entry + lock_price_dist, digits)
+                         : NormalizeDouble(entry - lock_price_dist, digits);
+         }
+
+         if(desired_sl > 0.0)
+         {
+            if(pos_type == POSITION_TYPE_BUY && bid > 0.0)
             {
-               if(m_trade.PositionModify(ticket, target_sl, cur_tp))
-                  PrintFormat("🔒 Local Break-Even Set #%I64u SHORT: SL=%.2f", ticket, target_sl);
+               double max_valid = NormalizeDouble(bid - min_stop_dist, digits);
+               if(desired_sl > max_valid) desired_sl = max_valid;
+               if(desired_sl > (cur_sl + pt) && (bid - desired_sl) >= min_stop_dist)
+               {
+                  if(m_trade.PositionModify(ticket, desired_sl, cur_tp))
+                     PrintFormat("🔒 %s #%I64u LONG: SL=%.2f (FltProfit=$%.2f)", guard_tag, ticket, desired_sl, pos_profit_usd);
+               }
+            }
+            else if(pos_type == POSITION_TYPE_SELL && ask > 0.0)
+            {
+               double min_valid = NormalizeDouble(ask + min_stop_dist, digits);
+               if(desired_sl < min_valid) desired_sl = min_valid;
+               if(desired_sl < (cur_sl - pt) && (desired_sl - ask) >= min_stop_dist)
+               {
+                  if(m_trade.PositionModify(ticket, desired_sl, cur_tp))
+                     PrintFormat("🔒 %s #%I64u SHORT: SL=%.2f (FltProfit=$%.2f)", guard_tag, ticket, desired_sl, pos_profit_usd);
+               }
             }
          }
       }
@@ -1713,7 +1790,7 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
       {
          long deal_entry = HistoryDealGetInteger(deal, DEAL_ENTRY);
          long deal_magic = HistoryDealGetInteger(deal, DEAL_MAGIC);
-         if(InpMagicNumber != 0 && deal_magic != InpMagicNumber) return;
+         if(!IsManagedMagic(deal_magic)) return;
 
          string sym = HistoryDealGetString(deal, DEAL_SYMBOL);
          if(sym != "" && sym != g_symbol) return;

@@ -227,19 +227,21 @@
       const pnlUsd = Number(p.profit || 0);
       const pnlR = riskUsd > 0 ? pnlUsd / riskUsd : 0;
       const comment = String(p.comment || "").toUpperCase();
-      let purp = idx === 1 ? "INITIAL" : "RECOVERY";
-      let stratM = "SMC_SWING";
-      let stratBadge = "🏛️ SMC Swing";
-      if (comment.includes("RAP")) {
+      const magicNum = Number(p.magic || 0);
+      const isManualPos = magicNum !== 797979;
+      let purp = isManualPos ? "MANUAL_ADOPTED" : (idx === 1 ? "INITIAL" : "RECOVERY");
+      let stratM = isManualPos ? "MT5_MANUAL" : "SMC_SWING";
+      let stratBadge = isManualPos ? "🖐️ MT5 Manual" : "🏛️ SMC Swing";
+      if (!isManualPos && comment.includes("RAP")) {
         stratM = "RAPID_FIRE";
         stratBadge = "⚡ Rapid Harvester";
-      } else if (comment.includes("RUN") || comment.includes("PROMOTED")) {
+      } else if (!isManualPos && (comment.includes("RUN") || comment.includes("PROMOTED"))) {
         stratM = "PROMOTED_RUNNER";
         stratBadge = "👑 Promoted Runner";
         purp = "PROMOTED_RUNNER";
       }
-      if (comment.includes("RECOVERY") || comment.includes("DCA")) purp = "RECOVERY";
-      else if (comment.includes("SCALE")) purp = "SCALE_IN";
+      if (!isManualPos && (comment.includes("RECOVERY") || comment.includes("DCA"))) purp = "RECOVERY";
+      else if (!isManualPos && comment.includes("SCALE")) purp = "SCALE_IN";
 
       unified.push({
         order_index: idx,
@@ -267,7 +269,60 @@
         tp1_hit: false,
         trailing_step_index: 0,
         created_bkk: "MT5 Live",
-        management_note_th: "ออเดอร์เปิดทำงานอยู่ในพอร์ต MetaTrader 5",
+        management_note_th: isManualPos ? "🖐️ ไม้มือใน MT5 (KAIROS ดูแลเก็บเร็วเต็มระบบ)" : "ออเดอร์เปิดทำงานอยู่ในพอร์ต MetaTrader 5",
+        trigger_reason: "",
+      });
+    });
+
+    // Also include ALL direct MT5 Pending Orders (LIMIT / STOP) for this symbol not yet in activeOrd!
+    mt5Pend.forEach((p) => {
+      const sym = String(p.symbol || CURRENT_SYMBOL).toUpperCase();
+      const isBtcPage = CURRENT_SYMBOL.includes("BTC");
+      if (isBtcPage !== sym.includes("BTC")) return;
+      const tStr = String(p.ticket || "");
+      if (tStr && seenTickets.has(tStr)) return;
+      if (tStr) seenTickets.add(tStr);
+
+      const idx = unified.length + 1;
+      const rawType = String(p.type || p.side || "BUY").toUpperCase();
+      const side = rawType.includes("SELL") ? "SELL" : "BUY";
+      const entry = Number(p.open_price || p.price || 0);
+      const sl = Number(p.sl || 0);
+      const tp2 = Number(p.tp || 0);
+      const lot = Number(p.lots || p.volume || 0.01);
+      const cSize = isBtcPage ? 1 : 100;
+      const riskUsd = Math.max(1, sl > 0 ? Math.abs(entry - sl) * lot * cSize : 4.0);
+      const magicNum = Number(p.magic || 0);
+      const isManualPend = magicNum !== 797979;
+      const orderKind = rawType.includes("STOP") ? "STOP" : "LIMIT";
+
+      unified.push({
+        order_index: idx,
+        order_id: `MT5-PEND-${sym}-${side}-${tStr}`,
+        broker_ticket: p.ticket,
+        symbol: sym,
+        side,
+        purpose: isManualPend ? "MANUAL_PENDING" : "INITIAL",
+        strategy_mode: isManualPend ? "MT5_MANUAL" : "SMC_SWING",
+        strategy_badge: isManualPend ? `🖐️ MT5 Manual ${orderKind}` : `🏛️ SMC ${orderKind}`,
+        execution_type: orderKind,
+        status: "PENDING",
+        entry_mt5: entry,
+        stop_mt5: sl,
+        tp1_mt5: 0,
+        target_mt5: tp2,
+        breakeven_sl_mt5: entry,
+        lot_size: lot,
+        actual_risk_usd: riskUsd,
+        potential_profit_usd: tp2 > 0 ? Math.abs(tp2 - entry) * lot * cSize : 0,
+        reward_risk: sl > 0 && tp2 > 0 && Math.abs(entry - sl) > 0 ? Math.abs(tp2 - entry) / Math.abs(entry - sl) : 0,
+        floating_pnl_usd: 0,
+        floating_pnl_r: 0,
+        sl_moved_breakeven: false,
+        tp1_hit: false,
+        trailing_step_index: 0,
+        created_bkk: "MT5 Pending",
+        management_note_th: `⏳ คำสั่งรอล่วงหน้าใน MT5 (${side} ${orderKind} @ ${entry.toFixed(2)}) — กดยกเลิกจาก Dashboard ได้ทันที`,
         trigger_reason: "",
       });
     });
@@ -921,6 +976,56 @@
       })
       .join("");
 
+    const mobileCardsHtml = filtered
+      .map((o) => {
+        const role = getRoleMeta(o.purpose, o.strategy_mode);
+        const isBuy = o.side === "BUY";
+        const pnlUsd = Number(
+          o.realized_pnl_usd !== undefined && o.realized_pnl_usd !== null
+            ? o.realized_pnl_usd
+            : o.floating_pnl_usd || 0
+        );
+        const pnlR = Number(
+          o.realized_pnl_r !== undefined && o.realized_pnl_r !== null
+            ? o.realized_pnl_r
+            : o.floating_pnl_r || 0
+        );
+        const pnlClass = pnlUsd > 0 ? "pnl-pos" : pnlUsd < 0 ? "pnl-neg" : "";
+        const cardBorder = pnlUsd > 0 ? "mc-win" : pnlUsd < 0 ? "mc-loss" : "";
+        const signR = pnlR > 0 ? "+" : "";
+        const signUsd = pnlUsd > 0 ? "+" : "";
+        const statusStr = String(o.status || o.close_reason || "CLOSED");
+        const ticketStr = o.broker_ticket
+          ? `#${o.broker_ticket}`
+          : (o.broker_deal_id
+            ? `Deal #${o.broker_deal_id}`
+            : (o.order_id ? o.order_id.split("-").slice(-2).join("-") : "K79"));
+
+        return `
+          <div class="hist-mob-card ${cardBorder}">
+            <div class="hmc-top">
+              <div class="hmc-left">
+                <strong class="hmc-side ${isBuy ? "text-bull" : "text-bear"}">${o.side} ${Number(o.lot_size || 0.01).toFixed(2)}</strong>
+                <span class="order-role-badge ${role.cssClass}">${role.shortBadge}</span>
+              </div>
+              <div class="hmc-pnl mono ${pnlClass}">
+                <strong>${signUsd}${fmtUsd(pnlUsd)}</strong>
+                <small>(${signR}${pnlR.toFixed(2)}R)</small>
+              </div>
+            </div>
+            <div class="hmc-prices mono">
+              <span>เข้า <b>${fmtPrice(o.filled_price || o.entry_mt5)}</b> → ปิด <b>${o.close_price ? fmtPrice(o.close_price) : "—"}</b></span>
+              <span>SL <b class="text-bear">${fmtPrice(o.stop_mt5)}</b> • TP <b class="text-bull">${fmtPrice(o.target_mt5)}</b></span>
+            </div>
+            <div class="hmc-foot">
+              <span class="mono">${o.created_bkk || "-"} • ${ticketStr}</span>
+              <span class="hist-reason-tag">${statusStr}</span>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
     container.innerHTML = `
       <table class="history-table">
         <thead>
@@ -941,6 +1046,9 @@
           ${rowsHtml}
         </tbody>
       </table>
+      <div class="history-mobile-cards">
+        ${mobileCardsHtml}
+      </div>
     `;
   }
 
@@ -1222,6 +1330,15 @@
 
     const curPrice = Number(st.current_price || 0);
     const activeOrders = buildUnifiedActiveOrders(state, curPrice);
+    const mobOrdBadge = el("mobOrdersBadge");
+    if (mobOrdBadge) {
+      if (activeOrders.length > 0) {
+        mobOrdBadge.textContent = String(activeOrders.length);
+        mobOrdBadge.classList.remove("hidden");
+      } else {
+        mobOrdBadge.classList.add("hidden");
+      }
+    }
     const smcOrders = activeOrders.filter((o) => String(o.strategy_mode || "").toUpperCase() !== "RAPID_FIRE");
     const rapidOrders = activeOrders.filter((o) => String(o.strategy_mode || "").toUpperCase() === "RAPID_FIRE");
 
@@ -1253,6 +1370,10 @@
         if (setupStatus === "ACTIVE_IN_ZONE" || setupStatus === "READY") {
           smcBadge.textContent = "SIGNAL";
           smcText.textContent = `พบโซน ${setup.side || ""} M15 • กำลังตรวจเงื่อนไขเข้าไม้...`;
+        } else if (setupStatus === "WAIT_CANDLE_CLOSE") {
+          const sec = setup.candle_timing?.remaining_sec ?? "";
+          smcBadge.textContent = "WAIT CANDLE";
+          smcText.textContent = `⏳ รอเข้าปลายแท่งเทียน M5 (เหลืออีก ${sec} วิ) เพื่อยืนยันทรงแท่ง...`;
         } else {
           smcBadge.textContent = "SCANNING";
           smcText.textContent = "กำลังสแกนโครงสร้าง M15 (OB / FVG / Sweep)...";
@@ -1453,6 +1574,16 @@
         cfg?.daily_profit_target_enabled ?? true
       );
     }
+    const tg = cfg?.telegram || (currentState && currentState.telegram) || {};
+    if (el("cfgTelegramEnabled")) {
+      el("cfgTelegramEnabled").checked = Boolean(tg.enabled ?? false);
+    }
+    if (el("cfgTelegramChatId") && tg.chat_id) {
+      el("cfgTelegramChatId").value = tg.chat_id;
+    }
+    if (el("cfgTailscaleUrl") && tg.tailscale_url) {
+      el("cfgTailscaleUrl").value = tg.tailscale_url;
+    }
   }
 
   // ---------------- Sideway Detection Popup (30s Safe Auto-Pause) & Auto-Resume ----------------
@@ -1527,7 +1658,61 @@
 
     const status = String(sg.status || "NORMAL");
 
-    // 1. Card 3 Status Banner
+    // 1. Card 4 Market Regime LED (Red glowing "Sideway" when Sideway, Green "Trending" when normal)
+    const ledSw = el("ledSideway");
+    const ledSwWrap = el("ledWrapSideway");
+    const ledSwTitle = el("ledSidewayTitle");
+    const ledSwText = el("ledSidewayText");
+    const regimePill = el("hubRegimePill");
+    const btnLedSw = el("btnLedSidewayQuick");
+    const isSwActive = Boolean(sg.is_sideway_now || status === "PAUSED_WAIT_BREAKOUT" || status === "PENDING_USER");
+    const mobSwDot = el("mobSidewayDot");
+    if (mobSwDot) {
+      if (isSwActive) mobSwDot.classList.remove("hidden");
+      else mobSwDot.classList.add("hidden");
+    }
+    if (ledSw && ledSwWrap && ledSwTitle && ledSwText) {
+      if (isSwActive) {
+        ledSwWrap.classList.add("is-sideway");
+        ledSw.className = "status-led led-red-pulse";
+        ledSwTitle.textContent = "🔴 Sideway";
+        if (status === "PAUSED_WAIT_BREAKOUT") {
+          ledSwText.textContent = `หยุดรอหลุดกรอบ • ${sg.reason_th || "Sideway"}`;
+        } else if (status === "PENDING_USER") {
+          ledSwText.textContent = `หยุดชั่วคราว รอเลือก (${sg.remaining_sec || 30}s)`;
+        } else if (status === "CONTINUE_ALLOWED") {
+          ledSwText.textContent = `อนุญาตเทรดต่อ • ${sg.reason_th || "Sideway"}`;
+        } else {
+          ledSwText.textContent = sg.reason_th || "กราฟแกว่งตัวในกรอบ Sideway";
+        }
+        if (regimePill) {
+          regimePill.textContent = "Sideway";
+          regimePill.className = "regime-mini-pill pill-sideway";
+        }
+        if (btnLedSw) {
+          btnLedSw.classList.remove("hidden");
+          if (status === "PAUSED_WAIT_BREAKOUT" || status === "PENDING_USER") {
+            btnLedSw.textContent = "▶️ เปิดต่อ";
+            btnLedSw.dataset.action = "resume";
+          } else {
+            btnLedSw.textContent = "⏸️ หยุดรอ";
+            btnLedSw.dataset.action = "pause";
+          }
+        }
+      } else {
+        ledSwWrap.classList.remove("is-sideway");
+        ledSw.className = "status-led led-green";
+        ledSwTitle.textContent = "📈 สภาวะตลาด: Trending";
+        ledSwText.textContent = `${sg.regime || "TRENDING"} • พร้อมออกไม้ปกติ`;
+        if (regimePill) {
+          regimePill.textContent = "Trending";
+          regimePill.className = "regime-mini-pill pill-trend";
+        }
+        if (btnLedSw) btnLedSw.classList.add("hidden");
+      }
+    }
+
+    // 2. Card 3 Status Banner
     if (bar) {
       if (status === "PAUSED_WAIT_BREAKOUT" || status === "PENDING_USER") {
         bar.classList.remove("hidden", "mode-continue");
@@ -1592,13 +1777,56 @@
     if (!mem) return;
 
     const badge = el("aiMemStatsBadge");
+    const tot = Number(mem.total_trained_trades || 0);
+    const w = Number(mem.total_wins || 0);
+    const l = Number(mem.total_losses || 0);
+    const wr = Number(mem.overall_win_rate_pct || 0).toFixed(1);
+    const mat = Number(mem.maturity_pct || 0).toFixed(0);
     if (badge) {
-      const tot = Number(mem.total_trained_trades || 0);
-      const w = Number(mem.total_wins || 0);
-      const l = Number(mem.total_losses || 0);
-      const wr = Number(mem.overall_win_rate_pct || 0).toFixed(1);
-      const mat = Number(mem.maturity_pct || 0).toFixed(0);
       badge.textContent = `เทรนแล้ว: ${tot} ไม้ (ชนะ ${w} / แพ้ ${l} • Win ${wr}% • ความพร้อม ${mat}%)`;
+    }
+
+    // Update Compact LED in Top Card 4 (Online AI Memory — 0 API cost, local Python ML)
+    const ledAiMem = el("ledAiMem");
+    const ledAiMemText = el("ledAiMemText");
+    if (ledAiMem && ledAiMemText) {
+      const rl = String((ev && ev.risk_level) || "NEUTRAL");
+      const delta = ev && ev.confluence_delta != null ? Number(ev.confluence_delta) : 0;
+      const dStr = delta === 0 ? "0" : (delta > 0 ? `+${delta}` : `${delta}`);
+      if (rl === "HIGH_CAUTION") {
+        ledAiMem.className = "status-led led-red";
+        ledAiMemText.textContent = `เตือนแพ้บ่อย (${dStr}) • ${tot} ไม้`;
+      } else if (rl === "FAVORABLE") {
+        ledAiMem.className = "status-led led-green";
+        ledAiMemText.textContent = `ท่าชนะดี (${dStr}) • Win ${wr}%`;
+      } else if (rl === "LEARNING") {
+        ledAiMem.className = "status-led led-amber";
+        ledAiMemText.textContent = `สะสมข้อมูล (${tot}/3 ไม้)`;
+      } else {
+        ledAiMem.className = "status-led led-cyan";
+        ledAiMemText.textContent = `เทรน ${tot} ไม้ • Win ${wr}%`;
+      }
+    }
+
+    // Update Compact LED in Top Card 4 (Background Adaptive Analyzer 3+ Losses)
+    const ledAdapt = el("ledAdaptive");
+    const ledAdaptText = el("ledAdaptiveText");
+    if (ledAdapt && ledAdaptText) {
+      const lm = (state && state.loss_memory) || {};
+      const cb = (state && state.circuit_breaker_20pct) || {};
+      const streak = Number(lm.consecutive_loss_count ?? cb.consecutive_loss_count ?? 0);
+      const adapt = lm.adaptive_tuning || cb.adaptive_tuning || {};
+      const allocPct = Math.round(Number(adapt.lot_scale ?? 1.0) * 100);
+      if (streak >= 4) {
+        ledAdapt.className = "status-led led-red";
+        ledAdaptText.textContent = `ปรับเข้ม ${allocPct}% (แพ้ ${streak} ไม้)`;
+      } else if (streak >= 3) {
+        ledAdapt.className = "status-led led-amber";
+        ledAdaptText.textContent = `ปรับจูน ${allocPct}% (แพ้ ${streak}/3)`;
+      } else {
+        ledAdapt.className = "status-led led-green";
+        ledAdaptText.textContent = `ปกติ 100% (แพ้ ${streak}/3)`;
+      }
     }
 
     const evalEl = el("aiMemCurrentEval");
@@ -1824,6 +2052,61 @@
     if (modal) {
       modal.addEventListener("click", (e) => {
         if (e.target === modal) modal.classList.add("hidden");
+      });
+    }
+
+    const btnCopyTs = el("btnCopyTailscaleUrl");
+    if (btnCopyTs) {
+      btnCopyTs.addEventListener("click", () => {
+        const urlInput = el("cfgTailscaleUrl");
+        if (urlInput && urlInput.value) {
+          navigator.clipboard.writeText(urlInput.value).then(() => {
+            showToast("📋 คัดลอก Tailscale URL เรียบร้อย นำไปเปิดบนมือถือได้ทันที!");
+          }).catch(() => {
+            urlInput.select();
+            document.execCommand("copy");
+            showToast("📋 คัดลอก Tailscale URL เรียบร้อย");
+          });
+        }
+      });
+    }
+
+    const btnTestTg = el("btnTestTelegram");
+    if (btnTestTg) {
+      btnTestTg.addEventListener("click", async () => {
+        const botToken = (el("cfgTelegramBotToken")?.value || "").trim();
+        const chatId = (el("cfgTelegramChatId")?.value || "").trim();
+
+        if (!chatId && !el("cfgTelegramChatId")?.value) {
+          showToast("⚠️ กรุณากรอก Telegram Chat ID ก่อนทดสอบ");
+          return;
+        }
+
+        btnTestTg.disabled = true;
+        btnTestTg.textContent = "⏳ กำลังส่ง...";
+
+        try {
+          if (botToken || chatId) {
+            await fetch("/api/telegram/config", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ enabled: true, bot_token: botToken, chat_id: chatId }),
+            });
+          }
+
+          const resp = await fetch("/api/telegram/test", { method: "POST" });
+          const res = await resp.json();
+          if (res.ok) {
+            showToast("📲 ส่งข้อความทดสอบเข้า Telegram สำเร็จ! ตรวจสอบแอป Telegram ของท่าน");
+          } else {
+            showToast(`⚠️ ส่งไม่สำเร็จ: ${res.detail || res.error || "โปรดตรวจสอบ Token และ Chat ID"}`);
+          }
+        } catch (err) {
+          showToast(`❌ เชื่อมต่อผิดพลาด: ${err.message}`);
+        } finally {
+          btnTestTg.disabled = false;
+          btnTestTg.textContent = "📲 ทดสอบส่ง";
+        }
       });
     }
 
@@ -2203,6 +2486,52 @@
         sendSidewayDecision(act);
       });
     }
+    const btnLedSwQuick = el("btnLedSidewayQuick");
+    if (btnLedSwQuick) {
+      btnLedSwQuick.addEventListener("click", () => {
+        const act = btnLedSwQuick.dataset.action || "resume";
+        sendSidewayDecision(act);
+      });
+    }
+
+    // Mobile Bottom Navigation Tab Switcher (Native App-Style UX on <= 768px)
+    const mobNav = el("mobileBottomNav");
+    const validMobTabs = ["overview", "control", "orders", "history"];
+    function setMobileTab(tabName) {
+      const target = validMobTabs.includes(tabName) ? tabName : "overview";
+      validMobTabs.forEach((t) => document.body.classList.remove(`mob-tab-${t}`));
+      document.body.classList.add(`mob-tab-${target}`);
+      if (mobNav) {
+        mobNav.querySelectorAll(".mob-nav-btn").forEach((btn) => {
+          btn.classList.toggle("is-active", btn.dataset.mobTab === target);
+        });
+      }
+      try {
+        sessionStorage.setItem("k79_mob_tab", target);
+      } catch (_e) {}
+      if (window.innerWidth <= 768) {
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
+    }
+    if (mobNav) {
+      let savedTab = "overview";
+      try {
+        savedTab = sessionStorage.getItem("k79_mob_tab") || "overview";
+      } catch (_e) {}
+      setMobileTab(savedTab);
+      mobNav.querySelectorAll(".mob-nav-btn").forEach((btn) => {
+        btn.addEventListener("click", () => setMobileTab(btn.dataset.mobTab));
+      });
+    }
+
+    // Mobile Collapsible History Filter Panel Toggle
+    const btnToggleMobF = el("btnToggleMobFilters");
+    const histFilterPanel = el("historyFilterPanel");
+    if (btnToggleMobF && histFilterPanel) {
+      btnToggleMobF.addEventListener("click", () => {
+        histFilterPanel.classList.toggle("is-filters-open");
+      });
+    }
 
     const btnResetAiMem = el("btnResetAiMemory");
     if (btnResetAiMem) {
@@ -2386,6 +2715,15 @@
         };
         const keyVal = (el("cfgGeminiKey")?.value || "").trim();
         if (keyVal) payload.gemini_api_key = keyVal;
+
+        payload.telegram = {
+          enabled: Boolean(el("cfgTelegramEnabled")?.checked ?? false),
+          chat_id: (el("cfgTelegramChatId")?.value || "").trim(),
+        };
+        const tgToken = (el("cfgTelegramBotToken")?.value || "").trim();
+        if (tgToken) {
+          payload.telegram.bot_token = tgToken;
+        }
 
         try {
           const resp = await fetch("/api/settings", {

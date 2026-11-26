@@ -59,7 +59,7 @@ def evaluate_risk_and_size(
     def r_sym(val: Optional[float]) -> Optional[float]:
         return round(float(val), pip_digits) if val is not None else None
 
-    balance = float(config.get("account_balance") or 5000.0)
+    balance = float(config.get("account_balance") or 30.0)
     risk_pct = float(config.get("risk_per_trade_pct") or 1.0)
     if is_crypto:
         def_contract_size = 1.0
@@ -80,7 +80,7 @@ def evaluate_risk_and_size(
     is_scalp = (not is_smc_swing) and (trading_style in ("scalping", "micro_scalp", "robot_scalper", "rapid_fire_test"))
     min_rr = float(config.get("min_reward_risk") or 1.5)
     if is_rapid:
-        min_rr = min(min_rr, 0.20)
+        min_rr = min(min_rr, 0.85)
     elif is_robot:
         min_rr = min(min_rr, 0.45)
     elif is_scalp:
@@ -148,7 +148,8 @@ def evaluate_risk_and_size(
 
     # Smart Conviction-Based Dynamic Lot Allocation (Tier A+ / A / B / C)
     leverage = max(1.0, float(config.get("leverage") or 100.0))
-    max_margin_lot = floor_lot((balance * 0.25 * leverage) / max(1.0, contract_size * entry_mt5), lot_step=lot_step, max_lot=max_lot)
+    margin_util_cap = 0.45 if balance < 250.0 else 0.25
+    max_margin_lot = floor_lot((balance * margin_util_cap * leverage) / max(1.0, contract_size * entry_mt5), lot_step=lot_step, max_lot=max_lot)
     max_allowed_lot = floor_lot((balance * leverage) / max(1.0, contract_size * entry_mt5), lot_step=lot_step, max_lot=max_lot)
     loss_per_1lot = max(0.01, sl_distance_usd * contract_size)
     max_loss_cfg = float(config.get("max_loss_usd") or 0.0)
@@ -198,6 +199,10 @@ def evaluate_risk_and_size(
         robot_cfg = config.get("robot_scalper") or {}
         cfg_lot = float(robot_cfg.get("lot_size") or 0.01)
         lot_size = min(cfg_lot, 0.01) if min_lot <= 0.01 else min_lot
+    elif is_rapid:
+        rapid_cfg = config.get("rapid_fire_test") or {}
+        cfg_lot = float(rapid_cfg.get("lot_size") or 0.01)
+        lot_size = min(cfg_lot, 0.01) if min_lot <= 0.01 else min_lot
     else:
         # Micro-account intelligent scaling (< $250 balance on Gold) vs standard proportional scaling (>= $250)
         is_micro_account = (not is_crypto) and (not is_forex) and balance < 250.0
@@ -209,20 +214,25 @@ def evaluate_risk_and_size(
             smart_budget_usd = max(risk_budget_usd, tier_risk_cap_usd)
             raw_lot = smart_budget_usd / loss_per_1lot
             sized_lot = floor_lot(raw_lot, lot_step=lot_step, max_lot=min(max_lot, micro_lot_cap, max_margin_lot))
-            # Ensure minimum 0.01 lot can still execute when 0.01 risk is safely within micro ceiling (<= 10.5% balance)
+            # Hard Risk Ceiling for Small Accounts: Never allow 1 loss to exceed $3.50 (or 10% balance)
+            micro_risk_ceiling_usd = 3.50 if balance < 100.0 else max(balance * 0.105, 8.50)
             min_lot_risk = min_lot * loss_per_1lot
-            if sized_lot < min_lot and min_lot <= max_margin_lot and min_lot_risk <= max(balance * 0.105, 8.50):
+            if sized_lot < min_lot and min_lot <= max_margin_lot and min_lot_risk <= micro_risk_ceiling_usd:
                 lot_size = min_lot
             else:
                 lot_size = sized_lot
         else:
             # Standard accounts (>= $250): strict proportional risk budget with 4.5% hard single-trade cap
             hard_cap_usd = balance * 0.045
-            if max_loss_cfg > 0.0:
+            if max_loss_cfg > 0.0 and max_loss_cfg >= (balance * 0.05):
                 hard_cap_usd = min(hard_cap_usd, max_loss_cfg * 0.45)
             eff_budget = min(risk_budget_usd, hard_cap_usd)
             raw_lot = eff_budget / loss_per_1lot
-            lot_size = floor_lot(raw_lot, lot_step=lot_step, max_lot=min(max_lot, max_margin_lot))
+            sized_lot = floor_lot(raw_lot, lot_step=lot_step, max_lot=min(max_lot, max_margin_lot))
+            if sized_lot < min_lot and min_lot <= max_margin_lot and (min_lot * loss_per_1lot) <= max(eff_budget * 1.5, balance * 0.02):
+                lot_size = min_lot
+            else:
+                lot_size = sized_lot
 
     margin_required_usd = round((lot_size * contract_size * entry_mt5) / leverage, 2)
     free_margin_usd = round(balance - margin_required_usd, 2)
@@ -255,10 +265,39 @@ def evaluate_risk_and_size(
     caution_warnings: List[str] = []
     passed_checks: List[str] = []
 
+    # -1. Strict Entry Quality Gates (MTF Wicks + S/R Walls + Pattern Veto + Candle Confirmation + Counter-Trend Veto + Anti-Chase + RR Floor)
+    if trade_setup.get("entry_gate_blocked"):
+        gate_rs = trade_setup.get("entry_gate_reasons") or ["ยังไม่ผ่านด่านคัดกรองจุดเข้าคุณภาพ (MTF Wick / Wall / Pattern / Candle / RR)"]
+        for gr in gate_rs:
+            reject_reasons.append(str(gr))
+    pat_sig = trade_setup.get("pattern_signal") or {}
+    pat_status = str(pat_sig.get("status") or "forming").lower()
+    pat_score = int(pat_sig.get("score") or 0)
+    should_veto_pat = pat_sig.get("opposing") and (
+        pat_status in ("breakout", "confirmed") and pat_score >= 72
+    )
+    if should_veto_pat:
+        pat_msg = f"⛔ บล็อกคำสั่ง (Pattern Veto): ขัดแย้งกับรูปแบบกราฟ {pat_sig.get('name_th') or 'Opposing Pattern'} (Score {pat_score})"
+        if pat_msg not in reject_reasons:
+            reject_reasons.append(pat_msg)
+    elif pat_sig.get("opposing") and pat_score >= 75:
+        caution_warnings.append(
+            f"⚠️ รูปแบบกราฟตรงข้ามกำลังฟอร์มตัว ({pat_sig.get('name_th') or 'Opposing Pattern'}, Score {pat_score}) — โปรดระมัดระวัง"
+        )
+
     # 0. Strict >50% TP Win Probability & Advance Entry check (when configured)
     win_prob_passed = True
     break_even_pct = float(probs.get("break_even_win_pct") or round(100.0 / (1.0 + rr), 1))
     target_win_prob = min_win_prob if is_scalp else max(break_even_pct, round(min_win_prob * (break_even_pct / 50.0), 1))
+
+    # Hard Risk Ceiling for Small Accounts: Never allow 1 trade to risk > $3.50 (prevent disastrous drawdowns)
+    min_possible_risk = round(min_lot * sl_distance_usd * contract_size, 2)
+    if balance < 100.0 and not is_crypto and not is_forex and (actual_risk_usd > 3.50 or min_possible_risk > 3.50):
+        win_prob_passed = False
+        reject_reasons.append(
+            f"🛑 เกินเพดานความเสี่ยงพอร์ตเล็ก (Hard Risk Ceiling): ระยะ SL ${sl_distance_usd:.2f} (ความเสี่ยง ${max(actual_risk_usd, min_possible_risk):.2f}) "
+            f"เกินเพดานจำกัด $3.50 — รอย่อตัวเข้าใกล้ Order Block เพื่อลดระยะ SL ก่อนเข้า"
+        )
 
     if min_win_prob > 0.0:
         if is_scalp:
@@ -393,9 +432,10 @@ def evaluate_risk_and_size(
         )
 
     # 8. Leverage & Margin check
-    if margin_required_usd > balance:
+    min_margin_needed = (min_lot * contract_size * entry_mt5) / max(1.0, leverage)
+    if margin_required_usd > balance or (lot_size <= 0.0 and balance < min_margin_needed):
         reject_reasons.append(
-            f"Margin ไม่พอเปิดออเดอร์ (ต้องการ ${margin_required_usd:.2f} แต่มีทุน ${balance:.2f} ที่ Leverage 1:{int(leverage)}) — แนะนำเพิ่มทุนหรือปรับ Leverage"
+            f"Margin ไม่พอเปิดออเดอร์ (ต้องการ ${max(margin_required_usd, min_margin_needed):.2f} แต่มีทุน ${balance:.2f} ที่ Leverage 1:{int(leverage)}) — แนะนำเพิ่มทุนหรือปรับ Leverage"
         )
     elif margin_required_usd > balance * 0.70:
         caution_warnings.append(
@@ -404,6 +444,14 @@ def evaluate_risk_and_size(
     else:
         passed_checks.append(
             f"Margin ใช้ ${margin_required_usd:.2f} ({margin_required_usd / balance * 100:.1f}%) คงเหลือ Free Margin ${free_margin_usd:.2f} (Leverage 1:{int(leverage)})"
+        )
+
+    # 8.1 Daily Drawdown Gate (เพดานขาดทุนรายวัน)
+    max_daily_loss_pct = float(config.get("max_daily_loss_pct") or 0.0)
+    current_daily_loss_pct = float(config.get("current_daily_loss_pct") or 0.0)
+    if max_daily_loss_pct > 0.0 and current_daily_loss_pct >= max_daily_loss_pct:
+        reject_reasons.append(
+            f"แตะเพดานขาดทุนรายวัน ({current_daily_loss_pct:.1f}% >= {max_daily_loss_pct:.1f}%) — หยุดเปิดออเดอร์ใหม่เพื่อรักษาวินัย"
         )
 
     # 9.0 Daily Profit Target Gate (เป้ากำไรรายวัน)
@@ -499,13 +547,23 @@ def evaluate_risk_and_size(
         )
 
     ai_mem_eval = trade_setup.get("ai_memory_eval") or config.get("ai_memory_eval") or {}
-    if ai_mem_eval.get("insight_th"):
+    if ai_mem_eval.get("smart_veto"):
+        v_msg = str(ai_mem_eval.get("veto_reason_th") or ai_mem_eval.get("insight_th") or "🛑 AI Memory Smart Veto บล็อกรูปแบบที่แพ้ซ้ำซาก")
+        if v_msg not in reject_reasons:
+            reject_reasons.append(v_msg)
+    elif ai_mem_eval.get("insight_th"):
         if ai_mem_eval.get("risk_level") == "HIGH_CAUTION":
             caution_warnings.append(ai_mem_eval["insight_th"])
         else:
             passed_checks.append(ai_mem_eval["insight_th"])
 
-    if is_rapid:
+    if ai_mem_eval.get("smart_veto"):
+        verdict = "REJECT"
+        badge_th = "🛑 AI Memory Smart Veto (บล็อกรูปแบบที่สถิติแพ้ซ้ำซาก)"
+    elif is_rapid and (trade_setup.get("entry_gate_blocked") or rr < min_rr or reject_reasons or not win_prob_passed):
+        verdict = "REJECT"
+        badge_th = "⏳ รอจังหวะสไนเปอร์ (ยังไม่ผ่านด่าน MTF แท่งเทียน / แนวรับ-ต้าน / แพทเทิร์น / ความเสี่ยง)"
+    elif is_rapid:
         verdict = "PASS"
         badge_th = "⚡ โหมด Rapid Scalp สไนเปอร์ความถี่สูง (RAPID SCALP PASS)"
     elif reject_reasons:

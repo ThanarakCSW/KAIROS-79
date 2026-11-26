@@ -415,6 +415,64 @@ class TestStructureAndSMC(unittest.TestCase):
         self.assertEqual(setup["stop"], 2647.20)
         self.assertEqual(setup["tp1"], 2651.20)
 
+    def test_dealing_zone_gate_blocks_without_breakout_and_allows_with_breakout(self):
+        """Verify that SMC Dealing Zone Gate blocks entering in bad zones without breakout,
+        but permits entry when confirmed by a clear breakout signal."""
+        # 1. Structure in DISCOUNT zone
+        struct_discount = {
+            "current_price": 2650.00,
+            "atr14": 2.0,
+            "bars_count": 260,
+            "trend": {"bias": "BEARISH", "regime": "RANGING", "ema_alignment": "BEARISH"},
+            "swings": {"all": []},
+            "institutional_levels": {},
+            "scalping": {"scalp_bias": "BEARISH"},
+            "candle_behavior": {
+                "dealing_range": {"zone": "DISCOUNT", "position_pct": 20.0},
+                "bullish_pressure_pct": 45.0,
+                "bearish_pressure_pct": 55.0,
+                "live_signal": {"has_signal": False},
+            },
+        }
+
+        # Case A: DISCOUNT without breakout -> SELL is blocked by Dealing Zone Gate
+        setup_no_bo = build_trade_setup(
+            structure_res=struct_discount,
+            obs=[],
+            fvgs=[],
+            breaks=[],
+            sweeps=[],
+            liquidity_pools=[],
+            spread_usd=0.25,
+            trading_style="rapid_fire_test",
+            symbol="XAUUSD",
+        )
+        self.assertTrue(setup_no_bo["entry_gate_blocked"])
+        # In discount without breakout, side is steered to BUY for Ping-Pong bounce
+        self.assertEqual(setup_no_bo["side"], "BUY")
+
+        # Case B: DISCOUNT with verified Bearish Breakout -> SELL is ALLOWED as Breakout Expansion
+        breaks_bearish = [
+            {"type": "BOS", "direction": "BEARISH", "level": 2648.00, "break_index": 255}
+        ]
+        setup_bo = build_trade_setup(
+            structure_res=struct_discount,
+            obs=[],
+            fvgs=[],
+            breaks=breaks_bearish,
+            sweeps=[],
+            liquidity_pools=[],
+            spread_usd=0.25,
+            trading_style="rapid_fire_test",
+            symbol="XAUUSD",
+        )
+        self.assertEqual(setup_bo["side"], "SELL")
+        self.assertEqual(setup_bo["setup_archetype"], "BREAKOUT_EXPANSION_SELL")
+        self.assertIn("Breakout Expansion", setup_bo["style_label_th"])
+        # Verify no dealing zone veto reason in entry_gate_reasons
+        dz_vetos = [r for r in setup_bo.get("entry_gate_reasons", []) if "Dealing Zone Gate" in r]
+        self.assertEqual(len(dz_vetos), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

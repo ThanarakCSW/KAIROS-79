@@ -97,6 +97,8 @@ class TestRapidFireDemoMode(unittest.TestCase):
             trading_style="rapid_fire_test",
             symbol="XAUUSD",
         )
+        setup["entry_gate_blocked"] = False
+        setup["entry_gate_reasons"] = []
         sim = {
             "scanner_status": "SIGNAL_READY",
             "probabilities": {"win_pct": 65.0, "break_even_win_pct": 50.0},
@@ -160,11 +162,11 @@ class TestRapidFireDemoMode(unittest.TestCase):
         self.assertEqual(len(mgr.active_orders), 2)
 
     def test_rapid_fire_core_toggle(self):
-        """Verify toggle_rapid_fire_mode switches timeframe to M1 and sets config."""
+        """Verify toggle_rapid_fire_mode sets primary timeframe to M5 (with M1 sniper) and sets config."""
         core = TradingAssistantCore("XAUUSD", persistence_path=self.persist_path)
         was_on = core.toggle_rapid_fire_mode(True)
         self.assertTrue(was_on)
-        self.assertEqual(core.timeframe, "M1")
+        self.assertEqual(core.timeframe, "M5")
         self.assertTrue(core.config["rapid_fire_test"]["enabled"])
 
         was_off = core.toggle_rapid_fire_mode(False)

@@ -243,6 +243,7 @@ TF_TO_TV = {
     "M1": "1",
     "M5": "5",
     "M15": "15",
+    "M30": "30",
     "H1": "60",
     "H4": "240",
 }
@@ -253,6 +254,7 @@ TF_TO_BINANCE = {
     "M1": "1m",
     "M5": "5m",
     "M15": "15m",
+    "M30": "30m",
     "H1": "1h",
     "H4": "4h",
 }
@@ -261,6 +263,7 @@ TF_TO_YAHOO = {
     "M1": ("1d", "1m"),
     "M5": ("5d", "5m"),
     "M15": ("1mo", "15m"),
+    "M30": ("1mo", "30m"),
     "H1": ("1mo", "60m"),
     "H4": ("3mo", "60m"),
 }
@@ -269,6 +272,7 @@ TF_SECONDS = {
     "M1": 60,
     "M5": 300,
     "M15": 900,
+    "M30": 1800,
     "H1": 3600,
     "H4": 14400,
 }
@@ -1063,7 +1067,7 @@ class MarketDataHub:
         primary_bars: Optional[List[Dict[str, Any]]] = None,
         offset_usd: float = 0.0,
     ) -> Dict[str, List[Dict[str, Any]]]:
-        """Return offset-adjusted bars for M5, M15, H1, and H4 for Multi-Timeframe analysis."""
+        """Return offset-adjusted bars for M5, M15, M30, H1, and H4 for Multi-Timeframe analysis."""
         p_tf = primary_tf.upper()
         result: Dict[str, List[Dict[str, Any]]] = {}
         if p_tf == "M1" and primary_bars is not None:
@@ -1071,9 +1075,9 @@ class MarketDataHub:
         is_offline = self.replay_mode or self.source.startswith("offline")
         end_idx = max(60, min(len(self.fixture_bars), self.replay_cursor))
         sliced_m5 = [dict(b) for b in self.fixture_bars[:end_idx]]
-        ttl_map = {"M5": 25.0, "M15": 60.0, "H1": 120.0, "H4": 180.0}
+        ttl_map = {"M1": 5.0, "M5": 25.0, "M15": 45.0, "M30": 60.0, "H1": 120.0, "H4": 180.0}
 
-        for tf in ("M5", "M15", "H1", "H4"):
+        for tf in ("M1", "M5", "M15", "M30", "H1", "H4"):
             if tf == p_tf and primary_bars is not None:
                 result[tf] = primary_bars
                 continue
@@ -1082,6 +1086,9 @@ class MarketDataHub:
             else:
                 feed = self.get_bars(tf, force_refresh=False, ttl_seconds=ttl_map.get(tf, 60.0))
                 raw = (feed.get("bars") or [])[-300:]
+                if not raw and tf == "M30":
+                    m5_feed = self.get_bars("M5", force_refresh=False, ttl_seconds=ttl_map["M5"])
+                    raw = resample_bars((m5_feed.get("bars") or [])[-600:], "M30")[-300:]
             result[tf] = [
                 {
                     "t": int(b["t"]),

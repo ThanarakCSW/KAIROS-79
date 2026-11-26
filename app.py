@@ -58,6 +58,7 @@ from engine.risk_gate import evaluate_risk_and_size
 from engine.signal_tracker import evaluate_signal_performance
 from engine.simulate import optimize_setup_for_win_prob, run_simulation
 from engine.smc import analyze_smc
+from engine.telegram_notifier import TelegramNotifier, detect_tailscale_ip
 from engine.structure import (
     analyze_multi_timeframe,
     analyze_structure,
@@ -112,6 +113,9 @@ class TradingAssistantCore:
         except Exception:
             pass
         self.ea_bridge = EABridgeManager(CONFIG_PATH)
+        ea_cfg = self.config.get("auto_trading") or {}
+        if "enabled" in ea_cfg:
+            self.ea_bridge.auto_trading_enabled = bool(ea_cfg["enabled"])
         self.timeframe = str(self.config.get("default_timeframe") or "M5").upper()
         self.config["robot_scalper"] = {"enabled": False}
         if os.environ.get("K79_TEST_MODE") == "1":
@@ -123,6 +127,9 @@ class TradingAssistantCore:
             self.trading_style = str(self.config.get("trading_style") or "intraday").lower()
             if self.trading_style not in ("intraday", "scalping", "micro_scalp"):
                 self.trading_style = "intraday"
+        self.telegram: Optional[TelegramNotifier] = None
+        self.prev_market_regime: Optional[str] = None
+        self.prev_sideway_status: Optional[str] = None
         self.last_state: Optional[Dict[str, Any]] = None
         self.last_alert_fingerprint: Optional[str] = None
         self.sideway_guard: Dict[str, Any] = {
@@ -144,8 +151,13 @@ class TradingAssistantCore:
             "range_ratio": 1.0,
         }
 
-    def update_sideway_guard(self, structure: Dict[str, Any], now_ts: int) -> Dict[str, Any]:
-        """Track Sideway regime, pause new orders & prompt user (30s auto-pause), and auto-resume on Trend Breakout."""
+    def update_sideway_guard(
+        self,
+        structure: Dict[str, Any],
+        now_ts: int,
+        mtf: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Track Multi-Timeframe Sideway regime (M1+M5+M15+M30+H1), pause new orders, and auto-resume on Trend Breakout."""
         sg = self.sideway_guard
         tr_info = structure.get("trend") or {}
         tr_reg = str(tr_info.get("regime") or "").upper()
@@ -155,7 +167,7 @@ class TradingAssistantCore:
         rng_ratio = float(vf.get("range_expansion_ratio") if vf.get("range_expansion_ratio") is not None else 1.0)
         flow_st = str(vf.get("flow_state") or "").upper()
 
-        is_sideway_now = bool(
+        is_primary_sideway = bool(
             "RANGING" in tr_reg
             or "SIDEWAY" in tr_reg
             or tr_bias in ("NEUTRAL", "CHOP", "SIDEWAY")
@@ -163,6 +175,20 @@ class TradingAssistantCore:
             or "CONSOLIDATION" in flow_st
             or (vf.get("range_expansion_ratio") is not None and rng_ratio < 0.72)
         )
+
+        mtf_reg = (mtf or {}).get("mtf_regime") or {}
+        mtf_tfs = (mtf or {}).get("timeframes") or {}
+        if mtf_tfs:
+            m5_info = mtf_tfs.get("M5") or {}
+            m15_info = mtf_tfs.get("M15") or {}
+            htf_sideway = bool(mtf_reg.get("is_mtf_sideway"))
+            htf_breakout = bool(mtf_reg.get("is_mtf_breakout"))
+            is_sideway_now = bool(
+                (is_primary_sideway and (htf_sideway or not htf_breakout))
+                or (m5_info.get("is_sideway") and m15_info.get("is_sideway"))
+            )
+        else:
+            is_sideway_now = is_primary_sideway
 
         reasons: List[str] = []
         if "RANGING" in tr_reg or "SIDEWAY" in tr_reg:
@@ -175,12 +201,19 @@ class TradingAssistantCore:
             reasons.append("ตลาดบีบกรอบพักตัว (CONSOLIDATION)")
         if vf.get("range_expansion_ratio") is not None and rng_ratio < 0.72:
             reasons.append(f"กรอบแท่งแคบกว่าค่าเฉลี่ย ({rng_ratio:.2f}x)")
+        if mtf_reg.get("sideway_tfs"):
+            reasons.append("MTF Sideway: " + ", ".join(mtf_reg["sideway_tfs"]))
 
         sg["is_sideway_now"] = is_sideway_now
+        sg["mtf_sideway_tfs"] = list(mtf_reg.get("sideway_tfs") or [])
+        sg["mtf_breakout_tfs"] = list(mtf_reg.get("breakout_tfs") or [])
         sg["regime"] = tr_reg or "UNKNOWN"
         sg["ema_alignment"] = ema_al or "UNKNOWN"
         sg["range_ratio"] = round(rng_ratio, 2)
-        sg["reason_th"] = " • ".join(reasons) if reasons else "กราฟเคลื่อนไหวเป็นเทรนด์ปกติ"
+        if not is_sideway_now and mtf_reg.get("breakout_tfs"):
+            sg["reason_th"] = "🚀 Breakout MTF ชัดเจน (" + ", ".join(mtf_reg["breakout_tfs"]) + ")"
+        else:
+            sg["reason_th"] = " • ".join(reasons) if reasons else "กราฟเคลื่อนไหวเป็นเทรนด์ปกติ (M1+MTF)"
 
         if is_sideway_now:
             sg["sideway_confirm_count"] = min(10, int(sg.get("sideway_confirm_count", 0)) + 1)
@@ -286,6 +319,43 @@ class TradingAssistantCore:
         setup["allocation_factor"] = round(max(0.40, min(1.40, base_alloc * lot_mult)), 2)
         setup["ai_memory_eval"] = pred
         setup["ai_features"] = pred.get("features") or {}
+        if pred.get("smart_veto"):
+            setup["entry_gate_blocked"] = True
+            setup["status"] = "WAIT_RETRACEMENT"
+            gate_rs = list(setup.get("entry_gate_reasons") or [])
+            v_msg = str(pred.get("veto_reason_th") or pred.get("insight_th") or "🛑 AI Memory Smart Veto บล็อกรูปแบบที่แพ้ซ้ำซาก")
+            if v_msg not in gate_rs:
+                gate_rs.append(v_msg)
+            setup["entry_gate_reasons"] = gate_rs
+
+        # SL Loss-Zone (5 min Rapid / 10 min SMC) & Post-Reversal-Exit Cooldown Guard (3 min)
+        strat_hint = "RAPID_FIRE" if "rapid" in str(setup.get("trading_style") or "").lower() else "SMC_SWING"
+        zone_cd = self.order_manager.check_recent_zone_cooldown(
+            symbol=self.symbol,
+            side=str(setup.get("side") or ""),
+            entry_price=float(setup.get("entry") or setup.get("current_price") or 0.0),
+            now_ts=int(time.time()),
+            strategy_mode=strat_hint,
+        )
+        if zone_cd.get("blocked"):
+            setup["entry_gate_blocked"] = True
+            setup["status"] = "WAIT_RETRACEMENT"
+            gate_rs = list(setup.get("entry_gate_reasons") or [])
+            z_msg = str(zone_cd.get("reason_th") or "⛔ พักโซนเดิมหลังเพิ่งชน SL")
+            if z_msg not in gate_rs:
+                gate_rs.append(z_msg)
+            setup["entry_gate_reasons"] = gate_rs
+            factors = list(setup.get("confluence_factors") or [])
+            if z_msg not in factors:
+                factors.append(z_msg)
+            if self.telegram:
+                self.telegram.notify_cooldown_triggered(
+                    rule_title=str(zone_cd.get("rule") or "Safety Cooldown"),
+                    reason_th=z_msg,
+                    duration_sec=180,
+                )
+            setup["confluence_factors"] = factors
+
         if pred.get("insight_th"):
             factors = list(setup.get("confluence_factors") or [])
             if pred["insight_th"] not in factors:
@@ -313,7 +383,7 @@ class TradingAssistantCore:
     def toggle_robot_mode(self, enabled: Optional[bool] = None) -> bool:
         """Deprecated: Robot scalper mode has been removed permanently due to high drawdown risk."""
         self.config["robot_scalper"] = {"enabled": False}
-        save_config(self.config)
+        self.save_config()
         return False
 
     def toggle_rapid_fire_mode(self, enabled: Optional[bool] = None) -> bool:
@@ -324,8 +394,9 @@ class TradingAssistantCore:
             new_val = bool(enabled)
         rf_cfg["enabled"] = new_val
         if new_val:
-            self.timeframe = "M1"
-            self.config["default_timeframe"] = "M1"
+            self.timeframe = "M5"
+            self.config["default_timeframe"] = "M5"
+            self.config.setdefault("auto_trading", {})["enabled"] = True
             self.ea_bridge.set_auto_trading(True)
             # Cancel any stale pending orders from other modes so test can trade immediately
             if self.order_manager.has_active_order():
@@ -337,8 +408,37 @@ class TradingAssistantCore:
                 act = self.order_manager.active_order
                 if act and act.get("status") == "PENDING" and act.get("trading_style") == "rapid_fire_test":
                     self.order_manager.cancel_active_order(reason="RAPID_FIRE_DEACTIVATED")
-        save_config(self.config)
+        self.save_config()
         return new_val
+
+    def dispatch_pending_order_actions(self) -> int:
+        """Immediately flush all queued MODIFY_ORDER / CLOSE_ORDER actions from OrderLifecycleManager
+        to MT5 EA Bridge so tick/heartbeat protective actions are NEVER dropped!"""
+        actions = self.order_manager.drain_pending_ea_actions()
+        if not actions:
+            return 0
+        if not self.ea_bridge.auto_trading_enabled:
+            return 0
+        dispatched = 0
+        for act in actions:
+            act_type = str(act.get("action_type") or "").upper()
+            payload = dict(act.get("payload") or {})
+            sig_id = str(act.get("signal_id") or "")
+            if not act_type or not payload:
+                continue
+            if sig_id and sig_id in self.ea_bridge.executed_signal_ids:
+                continue
+            if any(a.get("signal_id") == sig_id for a in self.ea_bridge.action_queue if sig_id):
+                continue
+            if payload.get("symbol") == self.symbol and self.broker_symbol:
+                payload["symbol"] = self.broker_symbol
+            self.ea_bridge.enqueue_action(
+                action_type=act_type,
+                payload=payload,
+                signal_id=sig_id or None,
+            )
+            dispatched += 1
+        return dispatched
 
     def compute_full_state(
         self,
@@ -360,10 +460,11 @@ class TradingAssistantCore:
 
         effective_style = "rapid_fire_test" if is_rapid else self.trading_style
 
-        # In rapid fire mode, prioritize M1 as the primary timeframe for fast execution unless explicitly requested
-        if is_rapid and (not timeframe or timeframe == "M5"):
-            tf = "M1"
-            self.timeframe = "M1"
+        # Standardize M5 as primary anchor timeframe for all setups (including Rapid Fire Hybrid)
+        # to ensure high-conviction structure, closed candle patterns, and healthy R:R ($3-$6 targets)
+        # while utilizing M1 multi-timeframe feed for precision sniper execution.
+        tf = (timeframe or "M5").upper()
+        self.timeframe = tf
 
         is_btc = "BTC" in self.symbol
         feed = self.hub.get_bars(tf, force_refresh=force_refresh, symbol=self.symbol)
@@ -491,22 +592,49 @@ class TradingAssistantCore:
             self.config["pnl_anchor_balance"] = anchor_bal
             self.config["pnl_anchor_ts"] = anchor_ts
             self.config["pnl_anchor_bkk"] = anchor_bkk
-            save_config(self.config)
+            self.save_config()
 
-        # Calculate session PnL cleanly from Anchored Balance (not polluted by old deals before setup)
+        # Calculate session PnL cleanly from Anchored Balance & separate non-trading balance operations (e.g. SetCustomBalance)
+        since_ts = anchor_ts if anchor_ts > 0 else (now_day * 86400)
+        all_order_hist = list(getattr(self.order_manager, "order_history", []) or [])
+        today_closed = [
+            o for o in all_order_hist
+            if int(o.get("closed_ts") or o.get("created_ts") or 0) >= since_ts
+            and not str(o.get("order_id") or "").startswith("test_")
+            and o.get("close_reason") not in ("TEST_CLEANUP", "SYSTEM_INIT")
+            and bool(o.get("broker_ticket") or o.get("broker_deal_id"))
+        ]
+        realized_trading_pnl_usd = round(
+            sum(
+                float(o["realized_pnl_usd"])
+                if o.get("realized_pnl_usd") is not None
+                else float(o.get("floating_pnl_usd") or 0.0)
+                for o in today_closed
+            ),
+            2,
+        )
+
+        raw_loss_pct = self.config.get("max_consecutive_loss_pct")
+        threshold_pct = float(raw_loss_pct) if raw_loss_pct is not None else 20.0
+        raw_max_loss_usd = self.config.get("max_loss_usd")
+
         if is_mt5_live and anchor_bal > 0.0:
+            raw_bal_diff = round(live_bal - anchor_bal, 2)
+            non_trading_delta = round(raw_bal_diff - realized_trading_pnl_usd, 2)
+            # Only rebase when order_history isn't wrapped at its 50-item cap and divergence > $25
+            hist_not_wrapped = not (len(all_order_hist) >= 50 and len(today_closed) >= 48)
+            if hist_not_wrapped and abs(non_trading_delta) > 25.0:
+                anchor_bal = round(max(1.0, anchor_bal + non_trading_delta), 2)
+                self.config["pnl_anchor_balance"] = anchor_bal
+                if raw_max_loss_usd is not None and float(raw_max_loss_usd) >= anchor_bal:
+                    rescaled_max_loss = round(anchor_bal * (threshold_pct / 100.0), 2)
+                    self.config["max_loss_usd"] = rescaled_max_loss
+                    raw_max_loss_usd = rescaled_max_loss
+                self.save_config()
             daily_realized_pnl_usd = round(live_bal - anchor_bal, 2)
             session_equity_pnl_usd = round(live_eq - anchor_bal, 2)
         else:
-            since_ts = anchor_ts if anchor_ts > 0 else (now_day * 86400)
-            today_closed = [
-                o for o in getattr(self.order_manager, "order_history", [])
-                if int(o.get("closed_ts") or o.get("created_ts") or 0) >= since_ts
-                and not str(o.get("order_id") or "").startswith("test_")
-                and o.get("close_reason") not in ("TEST_CLEANUP", "SYSTEM_INIT")
-                and bool(o.get("broker_ticket") or o.get("broker_deal_id"))
-            ]
-            daily_realized_pnl_usd = round(sum(float(o.get("realized_pnl_usd") or 0.0) for o in today_closed), 2)
+            daily_realized_pnl_usd = realized_trading_pnl_usd
             session_equity_pnl_usd = daily_realized_pnl_usd
 
         raw_target_cfg = self.config.get("daily_profit_target_usd")
@@ -524,7 +652,7 @@ class TradingAssistantCore:
         # Never re-ingest stale historical MT5 deals on server restart or after user System Reset!
         rec_loss_cutoff = max(anchor_ts, int(getattr(self.loss_memory, "last_reset_ts", 0) or 0), now_ts_eval - 1800)
         recorded_any_loss = False
-        for o in getattr(self.order_manager, "order_history", [])[-20:]:
+        for o in all_order_hist[-20:]:
             o_closed_ts = int(o.get("closed_ts") or o.get("created_ts") or 0)
             if (
                 not o.get("loss_pattern_recorded")
@@ -537,18 +665,15 @@ class TradingAssistantCore:
         if recorded_any_loss:
             self.order_manager.save_to_disk()
 
-        # Anchored Portfolio Loss Limit (always calculated from Balance at the time user set it!)
-        raw_loss_pct = self.config.get("max_consecutive_loss_pct")
-        threshold_pct = float(raw_loss_pct) if raw_loss_pct is not None else 20.0
-        raw_max_loss_usd = self.config.get("max_loss_usd")
+        # Anchored Portfolio Loss Limit (strictly trading PnL after isolating non-trading balance ops!)
         max_loss_usd = (
             round(float(raw_max_loss_usd), 2)
             if raw_max_loss_usd is not None and float(raw_max_loss_usd) > 0.0
             else round(anchor_bal * (threshold_pct / 100.0), 2)
         )
         stop_floor_balance = round(max(0.0, anchor_bal - max_loss_usd), 2)
-        worst_val = min(live_bal, live_eq)
-        anchor_drawdown_usd = round(max(0.0, anchor_bal - worst_val), 2)
+        worst_trading_pnl = min(daily_realized_pnl_usd, session_equity_pnl_usd)
+        anchor_drawdown_usd = round(max(0.0, -worst_trading_pnl), 2)
         anchor_drawdown_pct = round((anchor_drawdown_usd / max(1.0, anchor_bal)) * 100.0, 2)
         anchor_loss_tripped = bool(
             max_loss_usd > 0.0
@@ -614,6 +739,12 @@ class TradingAssistantCore:
                 f"🛑 แตะลิมิตขาดทุนพอร์ต -${anchor_drawdown_usd:.2f} (-{anchor_drawdown_pct:.1f}%) "
                 f"จาก Balance ตอนตั้ง ${anchor_bal:.2f} (Floor ${stop_floor_balance:.2f})"
             )
+            if self.telegram:
+                self.telegram.notify_max_drawdown_tripped(
+                    dd_usd=anchor_drawdown_usd,
+                    max_loss_usd=max_loss_usd,
+                    balance=float(self.config.get("account_balance") or anchor_bal),
+                )
             if self.ea_bridge.auto_trading_enabled:
                 self.ea_bridge.set_auto_trading(False)
             for act in list(self.order_manager.active_orders):
@@ -631,6 +762,12 @@ class TradingAssistantCore:
 
         # Daily Profit Target Enforcement: Lock profit, close open positions if equity reached target, pause Auto-Trading!
         if daily_profit_reached:
+            if self.telegram:
+                self.telegram.notify_daily_profit_target_reached(
+                    today_pnl=effective_profit_usd,
+                    target_pnl=daily_profit_target_usd,
+                    balance=float(self.config.get("account_balance") or anchor_bal),
+                )
             if self.ea_bridge.auto_trading_enabled:
                 self.ea_bridge.set_auto_trading(False)
             for act in list(self.order_manager.active_orders):
@@ -646,9 +783,59 @@ class TradingAssistantCore:
                     signal_id=f"profit_lock_close_{now_ts_eval // 5}",
                 )
 
-        # Sideway Guard State Machine: Auto-pause new orders & prompt user (30s safe default -> wait for breakout)
-        sw_guard = self.update_sideway_guard(structure, now_ts_eval)
+        # Sideway Guard State Machine: Synthesize M1 + M5/M15/M30/H1 before pausing or resuming breakout
+        sw_guard = self.update_sideway_guard(structure, now_ts_eval, mtf=mtf)
         sideway_paused = bool(sw_guard.get("block_new_orders", False))
+        curr_sw_status = str(sw_guard.get("status") or "NORMAL").upper()
+
+        # Market Regime Shift Detection (M1 + MTF Synthesis) & Telegram Notification
+        trend_ctx = structure.get("trend") or {}
+        mtf_reg = (mtf or {}).get("mtf_regime") or {}
+        raw_regime = str(trend_ctx.get("regime") or structure.get("market_regime") or "RANGING").upper()
+        flow_type = str((market_flow or {}).get("flow_type") or "").upper()
+        is_trending = bool(
+            (
+                "STRONG TREND" in raw_regime
+                or "TREND_EXPANSION" in flow_type
+                or "BREAKOUT" in raw_regime
+                or mtf_reg.get("is_mtf_breakout")
+            )
+            and not mtf_reg.get("is_mtf_sideway")
+        )
+        curr_regime = "TRENDING" if is_trending else "SIDEWAY"
+
+        # Check for Regime change (Sideway <-> Trending)
+        if self.prev_market_regime is not None and curr_regime != self.prev_market_regime:
+            if self.telegram:
+                vf_ctx = structure.get("volume_flow") or {}
+                self.telegram.notify_market_regime_change(
+                    old_regime="ตลาดพักตัว / ไซด์เวย์ (Sideway)" if self.prev_market_regime == "SIDEWAY" else "ตลาดมีทิศทาง / เทรนด์ (Trending)",
+                    new_regime="ตรวจพบการระเบิดเทรนด์ (Trending Breakout)" if curr_regime == "TRENDING" else "ตลาดเข้าสู่การพักตัว / ไซด์เวย์ (Sideway Consolidation)",
+                    bias=str(trend_ctx.get("bias") or structure.get("current_bias") or ""),
+                    rvol=float(vf_ctx.get("rvol") or 1.0),
+                    flow_state=str(vf_ctx.get("flow_state") or "NORMAL"),
+                )
+        self.prev_market_regime = curr_regime
+
+        # Check for Sideway Guard Status change (e.g. NORMAL <-> PAUSED_WAIT_BREAKOUT)
+        if self.prev_sideway_status is not None and curr_sw_status != self.prev_sideway_status:
+            if self.telegram:
+                if curr_sw_status == "PAUSED_WAIT_BREAKOUT":
+                    self.telegram.notify_cooldown_triggered(
+                        rule_title="Sideway Guard (พักการเทรดตลาดไซด์เวย์)",
+                        reason_th=str(sw_guard.get("reason_th") or "ตลาดแกว่งตัวในกรอบแคบมาก ผันผวนไร้ทิศทาง ระบบสั่งพักเพื่อความปลอดภัย"),
+                        duration_sec=int(sw_guard.get("countdown_sec") or 30),
+                    )
+                elif curr_sw_status == "NORMAL":
+                    vf_ctx = structure.get("volume_flow") or {}
+                    self.telegram.notify_market_regime_change(
+                        old_regime="ตลาดไซด์เวย์ (Sideway Pause)",
+                        new_regime="ตลาดเริ่มมีทิศทาง / ปลดล็อกเทรดปกติ",
+                        bias=str(trend_ctx.get("bias") or "NEUTRAL"),
+                        rvol=float(vf_ctx.get("rvol") or 1.0),
+                        flow_state="NORMAL",
+                    )
+        self.prev_sideway_status = curr_sw_status
 
         # Online AI Trade Memory: continuously train on any newly closed real trades (both WIN and LOSS!)
         try:
@@ -671,15 +858,19 @@ class TradingAssistantCore:
             and not str(o.get("order_id") or "").startswith("test_")
             and o.get("status") not in ("CANCELLED", "CLOSED_TEST_CLEANUP", "REJECTED")
         )
-        open_portfolio_risk_usd = (
-            sum(float(o.get("actual_risk_usd") or 0.0) for o in self.order_manager.active_orders)
-            if not self.order_manager.has_active_order()
-            else 0.0
+        open_portfolio_risk_usd = round(
+            sum(
+                float(o.get("actual_risk_usd") or 0.0)
+                for o in self.order_manager.active_orders
+                if o.get("status") == "FILLED"
+            ),
+            2,
         )
         def_contract_size = 1.0 if is_btc else 100.0
         contract_size = float(self.config.get("contract_size_btc" if is_btc else "contract_size") or def_contract_size)
         cfg_for_risk = dict(
             self.config,
+            account_balance=live_bal,
             symbol=self.symbol,
             contract_size=contract_size,
             broker_price_offset=0.0,
@@ -728,7 +919,9 @@ class TradingAssistantCore:
             config=self.config,
             symbol=self.symbol,
             market_context={"structure": structure, "smc": smc, "bars": chart_bars},
+            mt5_open_positions=ea_acc.get("open_positions") or [],
         )
+        self.dispatch_pending_order_actions()
 
         # Pre-News Position Shield: Cancel PENDING limit orders & move winning FILLED to Breakeven
         if pns_cfg.get("enabled", True) and news.get("is_imminent_news") and self.order_manager.has_active_order():
@@ -786,31 +979,31 @@ class TradingAssistantCore:
 
         min_conf = int((self.config.get("ai") or {}).get("auto_trigger_min_confluence") or 55)
 
-        if self.order_manager.has_active_order():
-            for act in list(self.order_manager.active_orders):
-                if act.get("status") == "PENDING" and act.get("trading_style") != effective_style:
-                    self.order_manager.cancel_active_order(reason="STYLE_CHANGED", order_id=act.get("order_id"))
-
         active_ord = self.order_manager.get_active_order_dict(cur_p) if self.order_manager.has_active_order() else None
         is_same_style_order = bool(active_ord and active_ord.get("trading_style") == effective_style)
+        can_auto_execute = bool(
+            self.ea_bridge.auto_trading_enabled
+            and not bool(ea_acc.get("kill_switch_tripped", False))
+        )
 
         if is_same_style_order:
-            # Autonomously scan and execute recovery (แก้ไม้) or scale-in (ทำกำไรเพิ่ม)
-            auto_event = self.order_manager.check_and_apply_auto_multi_order(
-                current_price=cur_p,
-                high=cur_hi,
-                low=cur_lo,
-                atr=atr_val,
-                structure=structure,
-                smc=smc,
-                risk_ticket=risk_ticket,
-                config=self.config,
-                ts=cur_ts,
-            )
-            if auto_event:
-                if not order_event:
-                    order_event = auto_event
-                active_ord = self.order_manager.get_active_order_dict(cur_p)
+            if can_auto_execute:
+                # Autonomously scan and execute recovery (แก้ไม้) or scale-in (ทำกำไรเพิ่ม)
+                auto_event = self.order_manager.check_and_apply_auto_multi_order(
+                    current_price=cur_p,
+                    high=cur_hi,
+                    low=cur_lo,
+                    atr=atr_val,
+                    structure=structure,
+                    smc=dict(smc, mtf=mtf),
+                    risk_ticket=risk_ticket,
+                    config=self.config,
+                    ts=cur_ts,
+                )
+                if auto_event:
+                    if not order_event:
+                        order_event = auto_event
+                    active_ord = self.order_manager.get_active_order_dict(cur_p)
 
             if active_ord:
                 cur_lev = max(1.0, float(self.config.get("leverage") or 100.0))
@@ -859,13 +1052,23 @@ class TradingAssistantCore:
         # Simultaneously evaluates enabled channels (SMC_SWING, RAPID_FIRE)
         primary_strat = "RAPID_FIRE" if effective_style == "rapid_fire_test" else "SMC_SWING"
 
-        # Channel 1: Primary Setup Registration (allows both ACTIVE_IN_ZONE and WAIT_RETRACEMENT pending limit OB setups!)
+        # Channel 1: Primary Setup Registration
+        # For RAPID_FIRE MARKET orders, strictly require ACTIVE_IN_ZONE (passed Candle/Trend/Anti-Chase/RR gates!).
         eff_min_conf = min_conf + int(adaptive_tuning.get("min_confluence_boost") or 0)
+        primary_gate_ok = (
+            not smc["trade_setup"].get("entry_gate_blocked")
+            and (
+                primary_strat != "RAPID_FIRE"
+                or str(smc["trade_setup"].get("status") or "").upper() == "ACTIVE_IN_ZONE"
+            )
+        )
         if (
-            not daily_profit_reached
+            can_auto_execute
+            and not daily_profit_reached
             and not anchor_loss_tripped
             and not sideway_paused
             and not loss_eval.get("is_high_risk")
+            and primary_gate_ok
             and risk_ticket.get("win_prob_passed", False)
             and risk_ticket.get("verdict") in ("PASS", "CAUTION")
             and smc["trade_setup"].get("confluence_score", 0) >= eff_min_conf
@@ -894,7 +1097,8 @@ class TradingAssistantCore:
         # Channel 2: Rapid Fire / Harvester (Parallel Channel — MTF S/R + Candlestick + Chart Patterns + Adaptive)
         is_rapid_cfg = bool((self.config.get("rapid_fire_test") or {}).get("enabled", False))
         if (
-            not daily_profit_reached
+            can_auto_execute
+            and not daily_profit_reached
             and not anchor_loss_tripped
             and not sideway_paused
             and is_rapid_cfg
@@ -916,7 +1120,10 @@ class TradingAssistantCore:
                 rapid_setup = rapid_smc.get("trade_setup")
                 rapid_ai_eval = self._apply_ai_memory_to_setup(rapid_setup, structure, mtf)
                 rapid_side = str((rapid_setup or {}).get("side") or "").upper()
-                rapid_ready = str((rapid_setup or {}).get("status") or "").upper() == "ACTIVE_IN_ZONE"
+                rapid_ready = (
+                    str((rapid_setup or {}).get("status") or "").upper() == "ACTIVE_IN_ZONE"
+                    and not (rapid_setup or {}).get("entry_gate_blocked")
+                )
                 existing_sides = {
                     str(o.get("side")).upper()
                     for o in self.order_manager.active_orders
@@ -963,7 +1170,8 @@ class TradingAssistantCore:
 
         # Channel 3: SMC Swing / Intraday (Flagship Model: always evaluates M15 higher timeframe!)
         if (
-            not daily_profit_reached
+            can_auto_execute
+            and not daily_profit_reached
             and not anchor_loss_tripped
             and not sideway_paused
             and primary_strat != "SMC_SWING"
@@ -995,8 +1203,12 @@ class TradingAssistantCore:
                     for o in self.order_manager.active_orders
                     if str(o.get("symbol", self.symbol)).upper() == self.symbol.upper()
                 }
-                # Direction Harmony Guard + Independent M15 Loss Eval & M15 Simulation
-                if swing_setup and swing_side and (not existing_sides or swing_side in existing_sides):
+                # Direction Harmony Guard + AI Memory Smart Veto + SL Zone Cooldown + Runaway Limit Guard
+                sw_entry_p = float((swing_setup or {}).get("entry") or cur_p)
+                sw_sl_d = max(2.5, abs(sw_entry_p - float((swing_setup or {}).get("stop") or sw_entry_p)))
+                sw_exec_t = str((swing_setup or {}).get("execution_type") or "LIMIT").upper()
+                sw_not_runaway = (sw_exec_t == "MARKET") or (abs(sw_entry_p - cur_p) <= max(20.0, sw_sl_d * 3.5))
+                if swing_setup and sw_not_runaway and not swing_setup.get("entry_gate_blocked") and swing_side and (not existing_sides or swing_side in existing_sides):
                     swing_loss_eval = self.loss_memory.evaluate_setup_risk(
                         trade_setup=swing_setup,
                         structure_res=swing_struct,
@@ -1019,6 +1231,7 @@ class TradingAssistantCore:
                         )
                         swing_ticket = evaluate_risk_and_size(trade_setup=swing_setup, simulation=swing_sim, news_status=news, config=cfg_swing)
                         if swing_ticket.get("win_prob_passed") and swing_ticket.get("verdict") in ("PASS", "CAUTION"):
+                            twin_opt = bool(self.config.get("multi_order", {}).get("twin_order_enabled", True))
                             self.order_manager.register_trade_setup(
                                 risk_ticket=swing_ticket,
                                 smc_setup=swing_setup,
@@ -1027,6 +1240,7 @@ class TradingAssistantCore:
                                 trading_style="intraday",
                                 symbol=self.symbol,
                                 strategy_mode="SMC_SWING",
+                                twin_order=twin_opt,
                             )
                             existing_sides.add(swing_side)
                             if not order_event:
@@ -1073,13 +1287,14 @@ class TradingAssistantCore:
                                 continue
 
                         ord_item["ea_dispatch_status"] = "DISPATCHED"
+                        fallback_lot = 0.01 if (is_btc or live_bal < 250.0) else 0.10
                         self.ea_bridge.enqueue_action(
                             action_type="OPEN_ORDER",
                             payload={
                                 "side": ord_item["side"],
                                 "order_type": exec_t,
                                 "symbol": self.broker_symbol,
-                                "lot": float(ord_item.get("lot_size") or (0.01 if is_btc else 0.10)),
+                                "lot": float(ord_item.get("lot_size") or fallback_lot),
                                 "price": entry_val,
                                 "sl": float(ord_item.get("stop_mt5") or 0.0),
                                 "tp": float(ord_item.get("target_mt5") or 0.0),
@@ -1090,7 +1305,21 @@ class TradingAssistantCore:
                             signal_id=sig_id,
                         )
 
-            # Case 2.4: Fast Breakeven Modify on MT5 (Sideway & Scalp Quick Lock)
+            # Flush any newly queued lifecycle actions (Ratchet SL, TP Compression, Reversal Harvest, Verify-Retry)
+            self.dispatch_pending_order_actions()
+
+            queued_mod_tickets = {
+                int((a.get("payload") or {}).get("ticket") or 0)
+                for a in self.ea_bridge.action_queue
+                if a.get("type") == "MODIFY_ORDER"
+            }
+            queued_close_tickets = {
+                int((a.get("payload") or {}).get("ticket") or 0)
+                for a in self.ea_bridge.action_queue
+                if a.get("type") == "CLOSE_ORDER"
+            }
+
+            # Case 2.4: Fast Breakeven Modify on MT5 (fallback if not already queued by Verify-Retry)
             if order_event and order_event.get("type") == "BREAKEVEN_LOCKED":
                 be_oid = order_event.get("order_id")
                 target_ord = next(
@@ -1098,19 +1327,22 @@ class TradingAssistantCore:
                     self.order_manager.active_order,
                 )
                 if target_ord and target_ord.get("broker_ticket") and order_event.get("be_sl"):
-                    new_sl_val = float(order_event["be_sl"])
-                    sig_be = f"{target_ord['order_id']}-BE-LOCK"
-                    if sig_be not in self.ea_bridge.executed_signal_ids:
-                        self.ea_bridge.enqueue_action(
-                            action_type="MODIFY_ORDER",
-                            payload={
-                                "ticket": int(target_ord["broker_ticket"]),
-                                "symbol": target_ord.get("symbol", self.symbol),
-                                "new_sl": new_sl_val,
-                                "new_tp": float(target_ord.get("target_mt5") or 0.0),
-                            },
-                            signal_id=sig_be,
-                        )
+                    bt_i = int(target_ord["broker_ticket"])
+                    if bt_i not in queued_mod_tickets:
+                        new_sl_val = float(order_event["be_sl"])
+                        sig_be = f"{target_ord['order_id']}-BE-LOCK"
+                        if sig_be not in self.ea_bridge.executed_signal_ids:
+                            self.ea_bridge.enqueue_action(
+                                action_type="MODIFY_ORDER",
+                                payload={
+                                    "ticket": bt_i,
+                                    "symbol": self.broker_symbol or target_ord.get("symbol", self.symbol),
+                                    "new_sl": new_sl_val,
+                                    "new_tp": float(target_ord.get("target_mt5") or 0.0),
+                                },
+                                signal_id=sig_be,
+                            )
+                            queued_mod_tickets.add(bt_i)
 
             # Case 2.5: TP1 Partial Close + Move SL to Breakeven
             if order_event and order_event.get("type") == "TP1_REACHED":
@@ -1131,35 +1363,39 @@ class TradingAssistantCore:
                         action_type="CLOSE_PARTIAL",
                         payload={
                             "ticket": int(target_ord["broker_ticket"]),
-                            "symbol": target_ord.get("symbol", "XAUUSD"),
+                            "symbol": self.broker_symbol or target_ord.get("symbol", "XAUUSD"),
                             "close_lot": close_lot,
                             "new_sl": be_sl,
                         },
                         signal_id=f"{target_ord['order_id']}-TP1",
                     )
 
-            # Case 2.6: Step Trailing Stop Modify on MT5
-            if order_event and order_event.get("type") == "TRAILING_STOP_UPDATED":
+            # Case 2.6: Step Trailing / Ratchet SL Modify on MT5 (fallback if not already queued)
+            if order_event and order_event.get("type") in ("TRAILING_STOP_UPDATED", "TP_COMPRESSED"):
                 trail_oid = order_event.get("order_id")
                 target_ord = next(
                     (o for o in self.order_manager.active_orders if o.get("order_id") == trail_oid),
                     self.order_manager.active_order,
                 )
-                if target_ord and target_ord.get("broker_ticket") and order_event.get("new_sl"):
-                    new_sl_val = float(order_event["new_sl"])
-                    step_idx = order_event.get("step_index", 1)
-                    sig_trail = f"{target_ord['order_id']}-TRAIL-{step_idx}"
-                    if sig_trail not in self.ea_bridge.executed_signal_ids:
-                        self.ea_bridge.enqueue_action(
-                            action_type="MODIFY_ORDER",
-                            payload={
-                                "ticket": int(target_ord["broker_ticket"]),
-                                "symbol": target_ord.get("symbol", "XAUUSD"),
-                                "new_sl": new_sl_val,
-                                "new_tp": float(target_ord.get("target_mt5") or 0.0),
-                            },
-                            signal_id=sig_trail,
-                        )
+                if target_ord and target_ord.get("broker_ticket"):
+                    bt_i = int(target_ord["broker_ticket"])
+                    if bt_i not in queued_mod_tickets:
+                        new_sl_val = float(order_event.get("new_sl") or target_ord.get("desired_stop_mt5") or target_ord.get("stop_mt5") or 0.0)
+                        new_tp_val = float(order_event.get("new_tp") or target_ord.get("desired_target_mt5") or target_ord.get("target_mt5") or 0.0)
+                        step_idx = order_event.get("step_index", 1)
+                        sig_trail = f"{target_ord['order_id']}-{order_event['type']}-{step_idx}-{int(time.time()) // 3}"
+                        if sig_trail not in self.ea_bridge.executed_signal_ids:
+                            self.ea_bridge.enqueue_action(
+                                action_type="MODIFY_ORDER",
+                                payload={
+                                    "ticket": bt_i,
+                                    "symbol": self.broker_symbol or target_ord.get("symbol", "XAUUSD"),
+                                    "new_sl": new_sl_val,
+                                    "new_tp": new_tp_val,
+                                },
+                                signal_id=sig_trail,
+                            )
+                            queued_mod_tickets.add(bt_i)
 
             # Case 2.7: Dynamic Order Morphing / Promotion on MT5 (Rapid / Scalp -> Swing Runner)
             if order_event and order_event.get("type") == "ORDER_PROMOTED_TO_RUNNER":
@@ -1169,20 +1405,22 @@ class TradingAssistantCore:
                     None,
                 )
                 if target_ord and target_ord.get("broker_ticket"):
-                    sig_prom = f"{target_ord['order_id']}-PROMOTED"
-                    if sig_prom not in self.ea_bridge.executed_signal_ids:
-                        self.ea_bridge.enqueue_action(
-                            action_type="MODIFY_ORDER",
-                            payload={
-                                "ticket": int(target_ord["broker_ticket"]),
-                                "symbol": target_ord.get("symbol", self.symbol),
-                                "new_sl": float(order_event.get("new_sl") or target_ord.get("stop_mt5")),
-                                "new_tp": float(order_event.get("new_tp") or target_ord.get("target_mt5")),
-                            },
-                            signal_id=sig_prom,
-                        )
+                    bt_i = int(target_ord["broker_ticket"])
+                    if bt_i not in queued_mod_tickets:
+                        sig_prom = f"{target_ord['order_id']}-PROMOTED"
+                        if sig_prom not in self.ea_bridge.executed_signal_ids:
+                            self.ea_bridge.enqueue_action(
+                                action_type="MODIFY_ORDER",
+                                payload={
+                                    "ticket": bt_i,
+                                    "symbol": self.broker_symbol or target_ord.get("symbol", self.symbol),
+                                    "new_sl": float(order_event.get("new_sl") or target_ord.get("stop_mt5")),
+                                    "new_tp": float(order_event.get("new_tp") or target_ord.get("target_mt5")),
+                                },
+                                signal_id=sig_prom,
+                            )
 
-            # Case 3: Autonomous Close / Invalidation (NEVER force-close for virtual SL/TP/BE — MT5 broker handles hard SL/TP natively!)
+            # Case 3: Autonomous Close / Invalidation (deduplicated against queued_close_tickets)
             if order_event and order_event.get("type") in (
                 "ORDER_CLOSED_DISADVANTAGE",
                 "BUNDLE_CIRCUIT_BREAKER",
@@ -1208,14 +1446,18 @@ class TradingAssistantCore:
                     if bt and bt not in tickets_to_close:
                         tickets_to_close.append(bt)
                 for t in tickets_to_close:
+                    ti = int(t)
+                    if ti in queued_close_tickets:
+                        continue
                     self.ea_bridge.enqueue_action(
                         action_type="CLOSE_ORDER",
-                        payload={"ticket": int(t), "symbol": self.symbol},
+                        payload={"ticket": ti, "symbol": self.broker_symbol or self.symbol},
                     )
+                    queued_close_tickets.add(ti)
                 if order_event.get("type") == "ROBOT_BASKET_CUT" and not tickets_to_close:
                     self.ea_bridge.enqueue_action(
                         action_type="CLOSE_ALL",
-                        payload={"symbol": self.symbol, "magic": 797979},
+                        payload={"symbol": self.broker_symbol or self.symbol, "magic": 797979},
                     )
 
         signal_tracker = evaluate_signal_performance(
@@ -1359,13 +1601,14 @@ class TradingAssistantCore:
                         and not any(a.get("signal_id") == sym_ord_id for a in self.ea_bridge.action_queue)
                     ):
                         sym_active_ord["ea_dispatch_status"] = "DISPATCHED"
+                        fallback_sym_lot = 0.01 if ("BTC" in sym or live_bal < 250.0) else 0.10
                         self.ea_bridge.enqueue_action(
                             action_type="OPEN_ORDER",
                             payload={
                                 "side": sym_active_ord["side"],
                                 "order_type": sym_active_ord.get("execution_type", "LIMIT"),
                                 "symbol": sym,
-                                "lot": float(sym_active_ord.get("lot_size") or 0.10),
+                                "lot": float(sym_active_ord.get("lot_size") or fallback_sym_lot),
                                 "price": float(sym_active_ord.get("entry_mt5") or sym_cur_p),
                                 "sl": float(sym_active_ord.get("stop_mt5") or 0.0),
                                 "tp": float(sym_active_ord.get("target_mt5") or 0.0),
@@ -1513,7 +1756,9 @@ class TradingAssistantCore:
                     (self.config.get("ai") or {}).get("api_key")
                     or os.environ.get("GEMINI_API_KEY")
                 ),
+                "telegram": self.telegram.get_public_config() if self.telegram else {},
             },
+            "telegram": self.telegram.get_public_config() if self.telegram else {},
         }
         self.last_state = state
         return state
@@ -1559,15 +1804,20 @@ class TradingAssistantCore:
         if "daily_profit_target_enabled" in payload:
             self.config["daily_profit_target_enabled"] = bool(payload["daily_profit_target_enabled"])
         if "auto_trading_enabled" in payload:
-            self.ea_bridge.set_auto_trading(bool(payload["auto_trading_enabled"]))
+            at_val = bool(payload["auto_trading_enabled"])
+            self.ea_bridge.set_auto_trading(at_val)
+            self.config.setdefault("auto_trading", {})["enabled"] = at_val
         elif "auto_trading" in payload and isinstance(payload["auto_trading"], dict):
             if "enabled" in payload["auto_trading"]:
-                self.ea_bridge.set_auto_trading(bool(payload["auto_trading"]["enabled"]))
+                at_val = bool(payload["auto_trading"]["enabled"])
+                self.ea_bridge.set_auto_trading(at_val)
+                self.config.setdefault("auto_trading", {})["enabled"] = at_val
 
         # Anchor Profit/Loss calculations to live MT5 Balance at the time user sets them!
         pnl_changed = (
             bool(payload.get("reanchor_pnl"))
             or ("daily_profit_target_usd" in payload and self.config.get("daily_profit_target_usd") != prev_target)
+            or ("account_balance" in payload)
             or ("max_consecutive_loss_pct" in payload and self.config.get("max_consecutive_loss_pct") != prev_loss_pct)
             or ("max_loss_usd" in payload and self.config.get("max_loss_usd") != prev_loss_usd)
             or float(self.config.get("pnl_anchor_balance") or 0.0) <= 0.0
@@ -1597,7 +1847,10 @@ class TradingAssistantCore:
                 self.config["circuit_breaker_20pct_tripped"] = False
 
         self.config["simulation_replays"] = max(
-            35000, int(self.config.get("simulation_replays") or 35000)
+            1500, min(5000, int(self.config.get("simulation_replays") or 2500))
+        )
+        self.config["simulation_replays_rapid"] = max(
+            500, min(2000, int(self.config.get("simulation_replays_rapid") or 1000))
         )
         if "multi_order" in payload and isinstance(payload["multi_order"], dict):
             self.config.setdefault("multi_order", {}).update(payload["multi_order"])
@@ -1620,10 +1873,25 @@ class TradingAssistantCore:
             if raw_key and " " not in raw_key and not raw_key.startswith("[MT5"):
                 self.config.setdefault("ai", {})["api_key"] = raw_key
                 gemini_updated = True
+        if "telegram" in payload and isinstance(payload["telegram"], dict):
+            tg_in = payload["telegram"]
+            cur_tg = self.config.setdefault("telegram", {})
+            if "enabled" in tg_in:
+                cur_tg["enabled"] = bool(tg_in["enabled"])
+            if "bot_token" in tg_in and str(tg_in["bot_token"]).strip() != "":
+                cur_tg["bot_token"] = str(tg_in["bot_token"]).strip()
+            if "chat_id" in tg_in:
+                cur_tg["chat_id"] = str(tg_in["chat_id"]).strip()
+            if "events" in tg_in and isinstance(tg_in["events"], dict):
+                cur_tg.setdefault("events", {}).update(tg_in["events"])
+            if self.telegram:
+                self.telegram.reload_config(self.config)
         save_config(self.config)
         return self.compute_full_state(force_ai=gemini_updated)
 
     def save_config(self) -> None:
+        if hasattr(self, "ea_bridge"):
+            self.config.setdefault("auto_trading", {})["enabled"] = bool(self.ea_bridge.auto_trading_enabled)
         save_config(self.config)
 
 
@@ -1712,6 +1980,14 @@ class AssistantServer:
             "XAUUSD": TradingAssistantCore("XAUUSD"),
         }
         self.core = self.cores["XAUUSD"]
+        self.telegram = TelegramNotifier(self.core.config, port=self.port)
+        for c in self.cores.values():
+            c.telegram = self.telegram
+            c.order_manager.notifier = self.telegram
+        if self.telegram.is_configured():
+            self.telegram.start_polling(state_provider=lambda: self.get_latest_system_state())
+        self._mt5_was_connected = False
+        self._last_mt5_check_ts = 0.0
         self.clients: Set[WebSocketClient] = set()
         self.auto_replay = False
         self._is_computing: Dict[str, bool] = {}
@@ -1720,6 +1996,25 @@ class AssistantServer:
 
     def get_core(self, symbol: Optional[str] = None) -> TradingAssistantCore:
         return self.cores["XAUUSD"]
+
+    def get_latest_system_state(self, symbol: Optional[str] = None) -> Dict[str, Any]:
+        c = self.get_core(symbol)
+        st = dict(c.last_state or {})
+        st["active_orders"] = list(c.order_manager.active_orders)
+        st["active_order"] = c.order_manager.active_order
+        st["order_history"] = list(getattr(c.order_manager, "order_history", []))
+        st["zone_cooldowns"] = list(getattr(c.order_manager, "zone_cooldowns", []))
+        if c.ea_bridge:
+            ea_acc = c.ea_bridge.account_info or {}
+            conn = bool(getattr(c.ea_bridge, "connected", False) or getattr(c.ea_bridge, "is_connected", False))
+            st["ea_bridge"] = {
+                "connected": conn,
+                "auto_trading_enabled": bool(getattr(c.ea_bridge, "auto_trading_enabled", False)),
+                "account_info": ea_acc,
+                "price": float((ea_acc.get("price") or 0.0)),
+                "action_queue_len": len(c.ea_bridge.action_queue),
+            }
+        return st
 
     async def broadcast(self, message: Dict[str, Any], symbol: Optional[str] = None) -> None:
         target_sym = (symbol or message.get("symbol") or (message.get("risk_ticket") or {}).get("symbol") or "XAUUSD").upper()
@@ -1736,256 +2031,351 @@ class AssistantServer:
 
     async def tv_ws_loop(self) -> None:
         """Primary Live Stream: real-time XAUUSD ticks directly from TradingView WebSocket (`OANDA:XAUUSD`)."""
-        async def on_tv_tick(
-            price: float,
-            bid: Optional[float],
-            ask: Optional[float],
-            ts: int,
-        ) -> None:
-            gold_core = self.cores["XAUUSD"]
-            has_subscribers = bool(self.clients)
-            has_ea = gold_core.ea_bridge.auto_trading_enabled or gold_core.ea_bridge.is_connected
-            if gold_core.hub.replay_mode or (not has_subscribers and not has_ea):
-                return
-            now = time.time()
-            self._last_tv_tick_ts = now
-            if has_subscribers and (now - self._last_ws_broadcast_ts < 0.25):
-                return
-            self._last_ws_broadcast_ts = now
+        while True:
+            try:
+                async def on_tv_tick(
+                    price: float,
+                    bid: Optional[float],
+                    ask: Optional[float],
+                    ts: int,
+                ) -> None:
+                    gold_core = self.cores.get("XAUUSD")
+                    if not gold_core:
+                        return
+                    has_subscribers = bool(self.clients)
+                    has_ea = gold_core.ea_bridge.auto_trading_enabled or gold_core.ea_bridge.is_connected
+                    if gold_core.hub.replay_mode or (not has_subscribers and not has_ea):
+                        return
+                    now = time.time()
+                    self._last_tv_tick_ts = now
+                    if has_subscribers and (now - self._last_ws_broadcast_ts < 0.25):
+                        return
+                    self._last_ws_broadcast_ts = now
 
-            offset = float(gold_core.config.get("broker_price_offset") or 0.0)
-            ingested = gold_core.hub.ingest_live_price(
-                timeframe=gold_core.timeframe,
-                price=price,
-                bid=bid,
-                ask=ask,
-                ts=ts,
-                offset_usd=offset,
-                symbol="XAUUSD",
-            )
-            if not ingested:
-                return
-            b = ingested["bar"]
-            ev = gold_core.order_manager.update_price_tick(
-                current_price=float(b["c"]),
-                high=float(b["h"]),
-                low=float(b["l"]),
-                ts=int(b["t"]),
-                contract_size=100.0,
-                config=gold_core.config,
-                symbol="XAUUSD",
-            )
-            if ingested["new_bar_closed"] or ev:
-                state = await asyncio.to_thread(gold_core.compute_full_state, None, True, False)
-                if has_subscribers:
-                    await self.broadcast(state, symbol="XAUUSD")
-            elif has_subscribers:
-                await self.broadcast(
-                    {
-                        "type": "tick",
-                        "symbol": "XAUUSD",
-                        "timeframe": gold_core.timeframe,
-                        "bar": ingested["bar"],
-                        "bid": ingested["bid"],
-                        "ask": ingested["ask"],
-                        "spread_points": ingested["spread_points"],
-                        "active_order": gold_core.order_manager.get_active_order_dict(float(b["c"])),
-                        "source": "tradingview_ws (OANDA:XAUUSD)",
-                    },
-                    symbol="XAUUSD",
-                )
+                    offset = float(gold_core.config.get("broker_price_offset") or 0.0)
+                    ingested = gold_core.hub.ingest_live_price(
+                        timeframe=gold_core.timeframe,
+                        price=price,
+                        bid=bid,
+                        ask=ask,
+                        ts=ts,
+                        offset_usd=offset,
+                        symbol="XAUUSD",
+                    )
+                    if not ingested:
+                        return
+                    b = ingested["bar"]
+                    ev = gold_core.order_manager.update_price_tick(
+                        current_price=float(b["c"]),
+                        high=float(b["h"]),
+                        low=float(b["l"]),
+                        ts=int(b["t"]),
+                        contract_size=100.0,
+                        config=gold_core.config,
+                        symbol="XAUUSD",
+                        market_context=(
+                            {"structure": gold_core.last_state.get("structure"), "smc": gold_core.last_state.get("smc")}
+                            if gold_core.last_state else None
+                        ),
+                        mt5_open_positions=(gold_core.ea_bridge.account_info or {}).get("open_positions") or [],
+                    )
+                    gold_core.dispatch_pending_order_actions()
+                    if ingested["new_bar_closed"] or ev:
+                        state = await asyncio.to_thread(gold_core.compute_full_state, None, True, False)
+                        if has_subscribers:
+                            await self.broadcast(state, symbol="XAUUSD")
+                    elif has_subscribers:
+                        await self.broadcast(
+                            {
+                                "type": "tick",
+                                "symbol": "XAUUSD",
+                                "timeframe": gold_core.timeframe,
+                                "bar": ingested["bar"],
+                                "bid": ingested["bid"],
+                                "ask": ingested["ask"],
+                                "spread_points": ingested["spread_points"],
+                                "active_order": gold_core.order_manager.get_active_order_dict(float(b["c"])),
+                                "source": "tradingview_ws (OANDA:XAUUSD)",
+                            },
+                            symbol="XAUUSD",
+                        )
 
-        await stream_tradingview_gold_ws(on_tv_tick)
+                await stream_tradingview_gold_ws(on_tv_tick)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.warning(f"TradingView WS loop error: {e}")
+                await asyncio.sleep(2.0)
 
     async def binance_ws_loop(self) -> None:
         """Fallback Stream: real-time gold trades from wss://stream.binance.com:9443/ws/paxgusdt@trade when TradingView WS is idle."""
-        gold_core = self.cores["XAUUSD"]
-        async def on_trade(trade_price: float, trade_ts: int) -> None:
-            has_subscribers = bool(self.clients)
-            has_ea = gold_core.ea_bridge.auto_trading_enabled or gold_core.ea_bridge.is_connected
-            if gold_core.hub.replay_mode or (not has_subscribers and not has_ea):
-                return
-            # Priority guard: if TradingView WS is streaming within last 5s, suppress Binance PAXG fallback ticks
-            if time.time() - self._last_tv_tick_ts < 5.0:
-                return
-            now = time.time()
-            if has_subscribers and (now - self._last_ws_broadcast_ts < 0.25):
-                return
-            self._last_ws_broadcast_ts = now
+        gold_core = self.cores.get("XAUUSD")
+        if not gold_core:
+            return
+        while True:
+            try:
+                async def on_trade(trade_price: float, trade_ts: int) -> None:
+                    has_subscribers = bool(self.clients)
+                    has_ea = gold_core.ea_bridge.auto_trading_enabled or gold_core.ea_bridge.is_connected
+                    if gold_core.hub.replay_mode or (not has_subscribers and not has_ea):
+                        return
+                    # Priority guard: if TradingView WS is streaming within last 5s, suppress Binance PAXG fallback ticks
+                    if time.time() - self._last_tv_tick_ts < 5.0:
+                        return
+                    now = time.time()
+                    if has_subscribers and (now - self._last_ws_broadcast_ts < 0.25):
+                        return
+                    self._last_ws_broadcast_ts = now
 
-            spot_equivalent = trade_price + gold_core.hub.basis_shift
-            offset = float(gold_core.config.get("broker_price_offset") or 0.0)
-            ingested = gold_core.hub.ingest_live_price(
-                timeframe=gold_core.timeframe,
-                price=spot_equivalent,
-                ts=trade_ts,
-                offset_usd=offset,
-                symbol="XAUUSD",
-            )
-            if not ingested:
-                return
-            b = ingested["bar"]
-            ev = gold_core.order_manager.update_price_tick(
-                current_price=float(b["c"]),
-                high=float(b["h"]),
-                low=float(b["l"]),
-                ts=int(b["t"]),
-                contract_size=100.0,
-                config=gold_core.config,
-                symbol="XAUUSD",
-            )
-            if ingested["new_bar_closed"] or ev:
-                state = await asyncio.to_thread(gold_core.compute_full_state, None, True, False)
-                if has_subscribers:
-                    await self.broadcast(state, symbol="XAUUSD")
-            elif has_subscribers:
-                await self.broadcast(
-                    {
-                        "type": "tick",
-                        "symbol": "XAUUSD",
-                        "timeframe": gold_core.timeframe,
-                        "bar": ingested["bar"],
-                        "active_order": gold_core.order_manager.get_active_order_dict(float(b["c"])),
-                        "source": ingested["source"],
-                    },
-                    symbol="XAUUSD",
-                )
+                    spot_equivalent = trade_price + gold_core.hub.basis_shift
+                    offset = float(gold_core.config.get("broker_price_offset") or 0.0)
+                    ingested = gold_core.hub.ingest_live_price(
+                        timeframe=gold_core.timeframe,
+                        price=spot_equivalent,
+                        ts=trade_ts,
+                        offset_usd=offset,
+                        symbol="XAUUSD",
+                    )
+                    if not ingested:
+                        return
+                    b = ingested["bar"]
+                    ev = gold_core.order_manager.update_price_tick(
+                        current_price=float(b["c"]),
+                        high=float(b["h"]),
+                        low=float(b["l"]),
+                        ts=int(b["t"]),
+                        contract_size=100.0,
+                        config=gold_core.config,
+                        symbol="XAUUSD",
+                        market_context=(
+                            {"structure": gold_core.last_state.get("structure"), "smc": gold_core.last_state.get("smc")}
+                            if gold_core.last_state else None
+                        ),
+                        mt5_open_positions=(gold_core.ea_bridge.account_info or {}).get("open_positions") or [],
+                    )
+                    gold_core.dispatch_pending_order_actions()
+                    if ingested["new_bar_closed"] or ev:
+                        state = await asyncio.to_thread(gold_core.compute_full_state, None, True, False)
+                        if has_subscribers:
+                            await self.broadcast(state, symbol="XAUUSD")
+                    elif has_subscribers:
+                        await self.broadcast(
+                            {
+                                "type": "tick",
+                                "symbol": "XAUUSD",
+                                "timeframe": gold_core.timeframe,
+                                "bar": ingested["bar"],
+                                "active_order": gold_core.order_manager.get_active_order_dict(float(b["c"])),
+                                "source": ingested["source"],
+                            },
+                            symbol="XAUUSD",
+                        )
 
-        await stream_binance_gold_ws(on_trade)
+                await stream_binance_gold_ws(on_trade)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.warning(f"Binance WS loop error: {e}")
+                await asyncio.sleep(2.0)
 
     async def binance_btc_ws_loop(self) -> None:
         """Stream real-time BTC trades from wss://stream.binance.com:9443/ws/btcusdt@trade."""
-        btc_core = self.cores["BTCUSD"]
+        btc_core = self.cores.get("BTCUSD")
+        if not btc_core:
+            return
         last_btc_broadcast = 0.0
 
-        async def on_btc_trade(trade_price: float, trade_ts: int) -> None:
-            nonlocal last_btc_broadcast
-            has_subscribers = bool(self.clients)
-            has_ea = btc_core.ea_bridge.auto_trading_enabled or btc_core.ea_bridge.is_connected
-            if btc_core.hub.replay_mode or (not has_subscribers and not has_ea):
-                return
-            now = time.time()
-            if has_subscribers and (now - last_btc_broadcast < 0.25):
-                return
-            last_btc_broadcast = now
+        while True:
+            try:
+                async def on_btc_trade(trade_price: float, trade_ts: int) -> None:
+                    nonlocal last_btc_broadcast
+                    has_subscribers = bool(self.clients)
+                    has_ea = btc_core.ea_bridge.auto_trading_enabled or btc_core.ea_bridge.is_connected
+                    if btc_core.hub.replay_mode or (not has_subscribers and not has_ea):
+                        return
+                    now = time.time()
+                    if has_subscribers and (now - last_btc_broadcast < 0.25):
+                        return
+                    last_btc_broadcast = now
 
-            offset = float(btc_core.config.get("broker_price_offset_btc") or 0.0)
-            ingested = btc_core.hub.ingest_live_price(
-                timeframe=btc_core.timeframe,
-                price=trade_price,
-                ts=trade_ts,
-                offset_usd=offset,
-                symbol="BTCUSD",
-            )
-            if not ingested:
-                return
-            b = ingested["bar"]
-            ev = btc_core.order_manager.update_price_tick(
-                current_price=float(b["c"]),
-                high=float(b["h"]),
-                low=float(b["l"]),
-                ts=int(b["t"]),
-                contract_size=1.0,
-                config=btc_core.config,
-                symbol="BTCUSD",
-            )
-            if ingested["new_bar_closed"] or ev:
-                state = await asyncio.to_thread(btc_core.compute_full_state, None, True, False)
-                if has_subscribers:
-                    await self.broadcast(state, symbol="BTCUSD")
-            elif has_subscribers:
-                await self.broadcast(
-                    {
-                        "type": "tick",
-                        "symbol": "BTCUSD",
-                        "timeframe": btc_core.timeframe,
-                        "bar": ingested["bar"],
-                        "active_order": btc_core.order_manager.get_active_order_dict(float(b["c"])),
-                        "source": "binance_ws (btcusdt@trade)",
-                    },
-                    symbol="BTCUSD",
-                )
+                    offset = float(btc_core.config.get("broker_price_offset_btc") or 0.0)
+                    ingested = btc_core.hub.ingest_live_price(
+                        timeframe=btc_core.timeframe,
+                        price=trade_price,
+                        ts=trade_ts,
+                        offset_usd=offset,
+                        symbol="BTCUSD",
+                    )
+                    if not ingested:
+                        return
+                    b = ingested["bar"]
+                    ev = btc_core.order_manager.update_price_tick(
+                        current_price=float(b["c"]),
+                        high=float(b["h"]),
+                        low=float(b["l"]),
+                        ts=int(b["t"]),
+                        contract_size=1.0,
+                        config=btc_core.config,
+                        symbol="BTCUSD",
+                        market_context=(
+                            {"structure": btc_core.last_state.get("structure"), "smc": btc_core.last_state.get("smc")}
+                            if btc_core.last_state else None
+                        ),
+                        mt5_open_positions=(btc_core.ea_bridge.account_info or {}).get("open_positions") or [],
+                    )
+                    btc_core.dispatch_pending_order_actions()
+                    if ingested["new_bar_closed"] or ev:
+                        state = await asyncio.to_thread(btc_core.compute_full_state, None, True, False)
+                        if has_subscribers:
+                            await self.broadcast(state, symbol="BTCUSD")
+                    elif has_subscribers:
+                        await self.broadcast(
+                            {
+                                "type": "tick",
+                                "symbol": "BTCUSD",
+                                "timeframe": btc_core.timeframe,
+                                "bar": ingested["bar"],
+                                "active_order": btc_core.order_manager.get_active_order_dict(float(b["c"])),
+                                "source": "binance_ws (btcusdt@trade)",
+                            },
+                            symbol="BTCUSD",
+                        )
 
-        await stream_binance_btc_ws(on_btc_trade)
+                await stream_binance_btc_ws(on_btc_trade)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.warning(f"Binance BTC WS loop error: {e}")
+                await asyncio.sleep(2.0)
 
     async def tick_loop(self) -> None:
         """Poll real spot Bid/Ask and trigger updates for subscribed symbol clients."""
         loop_counter = 0
         while True:
-            await asyncio.sleep(0.5)
-            has_ea_any = any(c.ea_bridge.auto_trading_enabled or c.ea_bridge.is_connected or c.order_manager.has_active_order() for c in self.cores.values())
-            if not self.clients and not has_ea_any:
-                continue
-            loop_counter += 1
-
-            for sym_name, core_inst in list(self.cores.items()):
-                has_sub = any(getattr(c, "symbol", "XAUUSD") == sym_name for c in self.clients)
-                has_ea_target = core_inst.ea_bridge.auto_trading_enabled or core_inst.ea_bridge.is_connected or core_inst.order_manager.has_active_order()
-                if not has_sub and not has_ea_target:
+            try:
+                await asyncio.sleep(0.5)
+                has_ea_any = any(
+                    c.ea_bridge.auto_trading_enabled or c.ea_bridge.is_connected or c.order_manager.has_active_order()
+                    for c in self.cores.values()
+                )
+                if not self.clients and not has_ea_any:
                     continue
+                loop_counter += 1
 
-                is_btc = "BTC" in sym_name
-                # 1. Replay Mode handling
-                if core_inst.hub.replay_mode:
-                    if self.auto_replay and loop_counter % 2 == 0:
-                        core_inst.hub.step_replay(1)
-                        state = await asyncio.to_thread(core_inst.compute_full_state)
-                        if has_sub:
-                            await self.broadcast(state, symbol=sym_name)
-                    elif core_inst.last_state and core_inst.last_state.get("bars"):
-                        last_bar = core_inst.last_state["bars"][-1]
-                        tick = core_inst.hub.simulate_live_tick(last_bar, offset_usd=0.0)
-                        if has_sub:
-                            await self.broadcast(
-                                {
-                                    "type": "tick",
-                                    "symbol": sym_name,
-                                    "timeframe": core_inst.timeframe,
-                                    "bar": tick,
-                                    "source": "offline_replay",
-                                },
-                                symbol=sym_name,
-                            )
-                    continue
-
-                # 2. Live Mode
-                spot = None
-                if HAS_MT5_LIB and _mt5_initialized:
-                    spot = await asyncio.to_thread(fetch_mt5_live_tick, core_inst.hub.preferred_symbol)
-                if not spot and not is_btc:
-                    if core_inst.ea_bridge.account_info.get("price") and not "BTC" in str(core_inst.ea_bridge.account_info.get("symbol", "")).upper():
-                        acc = core_inst.ea_bridge.account_info
-                        spot = {
-                            "price": float(acc["price"]),
-                            "bid": float(acc.get("bid") or acc["price"]),
-                            "ask": float(acc.get("ask") or acc["price"]),
-                            "spread_points": float(acc.get("spread_points") or 0.0),
-                            "source": f"mt5_broker ({acc.get('symbol', 'XAUUSD')})",
-                            "ts": int(time.time()),
-                        }
-                    elif not spot and (time.time() - self._last_tv_tick_ts > 5.0):
-                        spot = await asyncio.to_thread(fetch_live_spot_xauusd)
-
-                if spot:
-                    core_inst.hub.latest_spot_quote = spot
-                    is_mt5_feed = str(spot.get("source", "")).startswith("mt5_broker")
-                    offset = 0.0 if is_mt5_feed else float(core_inst.config.get("broker_price_offset_btc" if is_btc else "broker_price_offset") or 0.0)
-                    ingested = core_inst.hub.ingest_live_price(
-                        timeframe=core_inst.timeframe,
-                        price=spot["price"],
-                        bid=spot["bid"],
-                        ask=spot["ask"],
-                        ts=spot["ts"],
-                        offset_usd=offset,
-                        symbol=sym_name,
+                for sym_name, core_inst in list(self.cores.items()):
+                    has_sub = any(getattr(c, "symbol", "XAUUSD") == sym_name for c in self.clients)
+                    has_ea_target = (
+                        core_inst.ea_bridge.auto_trading_enabled
+                        or core_inst.ea_bridge.is_connected
+                        or core_inst.order_manager.has_active_order()
                     )
-                    if ingested:
-                        b = ingested["bar"]
+                    if not has_sub and not has_ea_target:
+                        continue
+
+                    is_btc = "BTC" in sym_name
+                    # 1. Replay Mode handling
+                    if core_inst.hub.replay_mode:
+                        if self.auto_replay and loop_counter % 2 == 0:
+                            core_inst.hub.step_replay(1)
+                            state = await asyncio.to_thread(core_inst.compute_full_state)
+                            if has_sub:
+                                await self.broadcast(state, symbol=sym_name)
+                        elif core_inst.last_state and core_inst.last_state.get("bars"):
+                            last_bar = core_inst.last_state["bars"][-1]
+                            tick = core_inst.hub.simulate_live_tick(last_bar, offset_usd=0.0)
+                            if has_sub:
+                                await self.broadcast(
+                                    {
+                                        "type": "tick",
+                                        "symbol": sym_name,
+                                        "timeframe": core_inst.timeframe,
+                                        "bar": tick,
+                                        "source": "offline_replay",
+                                    },
+                                    symbol=sym_name,
+                                )
+                        continue
+
+                    # 2. Live Mode
+                    spot = None
+                    try:
+                        spot = await asyncio.to_thread(fetch_mt5_live_tick, core_inst.hub.preferred_symbol)
+                    except Exception as e:
+                        logger.debug(f"fetch_mt5_live_tick error: {e}")
+
+                    if not spot and not is_btc:
+                        if core_inst.ea_bridge.account_info.get("price") and not "BTC" in str(core_inst.ea_bridge.account_info.get("symbol", "")).upper():
+                            acc = core_inst.ea_bridge.account_info
+                            spot = {
+                                "price": float(acc["price"]),
+                                "bid": float(acc.get("bid") or acc["price"]),
+                                "ask": float(acc.get("ask") or acc["price"]),
+                                "spread_points": float(acc.get("spread_points") or 0.0),
+                                "source": f"mt5_broker ({acc.get('symbol', 'XAUUSD')})",
+                                "ts": int(time.time()),
+                            }
+                        elif not spot and (time.time() - self._last_tv_tick_ts > 5.0):
+                            spot = await asyncio.to_thread(fetch_live_spot_xauusd)
+
+                    if spot:
+                        core_inst.hub.latest_spot_quote = spot
+                        is_mt5_feed = str(spot.get("source", "")).startswith("mt5_broker")
+                        offset = 0.0 if is_mt5_feed else float(core_inst.config.get("broker_price_offset_btc" if is_btc else "broker_price_offset") or 0.0)
+                        ingested = core_inst.hub.ingest_live_price(
+                            timeframe=core_inst.timeframe,
+                            price=spot["price"],
+                            bid=spot["bid"],
+                            ask=spot["ask"],
+                            ts=spot["ts"],
+                            offset_usd=offset,
+                            symbol=sym_name,
+                        )
+                        if ingested:
+                            b = ingested["bar"]
+                            ev = core_inst.order_manager.update_price_tick(
+                                current_price=float(b["c"]),
+                                high=float(b["h"]),
+                                low=float(b["l"]),
+                                ts=int(b["t"]),
+                                contract_size=1.0 if is_btc else 100.0,
+                                config=core_inst.config,
+                                symbol=sym_name,
+                                market_context=(
+                                    {"structure": core_inst.last_state.get("structure"), "smc": core_inst.last_state.get("smc")}
+                                    if core_inst.last_state else None
+                                ),
+                                mt5_open_positions=(core_inst.ea_bridge.account_info or {}).get("open_positions") or [],
+                            )
+                            core_inst.dispatch_pending_order_actions()
+                            if ingested["new_bar_closed"] or ev or loop_counter % 10 == 0:
+                                state = await asyncio.to_thread(
+                                    core_inst.compute_full_state, None, ingested["new_bar_closed"], False
+                                )
+                                if has_sub:
+                                    await self.broadcast(state, symbol=sym_name)
+                            elif has_sub:
+                                await self.broadcast(
+                                    {
+                                        "type": "tick",
+                                        "symbol": sym_name,
+                                        "timeframe": core_inst.timeframe,
+                                        "bar": ingested["bar"],
+                                        "bid": ingested["bid"],
+                                        "ask": ingested["ask"],
+                                        "spread_points": ingested["spread_points"],
+                                        "active_order": core_inst.order_manager.get_active_order_dict(float(b["c"])),
+                                        "source": spot["source"],
+                                    },
+                                    symbol=sym_name,
+                                )
+                    elif core_inst.last_state and core_inst.last_state.get("bars"):
+                        last_b = core_inst.last_state["bars"][-1]
+                        tick = core_inst.hub.simulate_live_tick(last_b, offset_usd=0.0)
                         ev = core_inst.order_manager.update_price_tick(
-                            current_price=float(b["c"]),
-                            high=float(b["h"]),
-                            low=float(b["l"]),
-                            ts=int(b["t"]),
+                            current_price=float(tick["c"]),
+                            high=float(tick["h"]),
+                            low=float(tick["l"]),
+                            ts=int(tick["t"]),
                             contract_size=1.0 if is_btc else 100.0,
                             config=core_inst.config,
                             symbol=sym_name,
@@ -1993,11 +2383,11 @@ class AssistantServer:
                                 {"structure": core_inst.last_state.get("structure"), "smc": core_inst.last_state.get("smc")}
                                 if core_inst.last_state else None
                             ),
+                            mt5_open_positions=(core_inst.ea_bridge.account_info or {}).get("open_positions") or [],
                         )
-                        if ingested["new_bar_closed"] or ev or loop_counter % 10 == 0:
-                            state = await asyncio.to_thread(
-                                core_inst.compute_full_state, None, ingested["new_bar_closed"], False
-                            )
+                        core_inst.dispatch_pending_order_actions()
+                        if ev or loop_counter % 10 == 0:
+                            state = await asyncio.to_thread(core_inst.compute_full_state, None, False, False)
                             if has_sub:
                                 await self.broadcast(state, symbol=sym_name)
                         elif has_sub:
@@ -2006,63 +2396,37 @@ class AssistantServer:
                                     "type": "tick",
                                     "symbol": sym_name,
                                     "timeframe": core_inst.timeframe,
-                                    "bar": ingested["bar"],
-                                    "bid": ingested["bid"],
-                                    "ask": ingested["ask"],
-                                    "spread_points": ingested["spread_points"],
-                                    "active_order": core_inst.order_manager.get_active_order_dict(float(b["c"])),
-                                    "source": spot["source"],
+                                    "bar": tick,
+                                    "active_order": core_inst.order_manager.get_active_order_dict(float(tick["c"])),
+                                    "source": core_inst.last_state.get("data_source", "live"),
                                 },
                                 symbol=sym_name,
                             )
-                elif core_inst.last_state and core_inst.last_state.get("bars"):
-                    last_b = core_inst.last_state["bars"][-1]
-                    tick = core_inst.hub.simulate_live_tick(last_b, offset_usd=0.0)
-                    ev = core_inst.order_manager.update_price_tick(
-                        current_price=float(tick["c"]),
-                        high=float(tick["h"]),
-                        low=float(tick["l"]),
-                        ts=int(tick["t"]),
-                        contract_size=1.0 if is_btc else 100.0,
-                        config=core_inst.config,
-                        symbol=sym_name,
-                    )
-                    if ev or loop_counter % 10 == 0:
-                        state = await asyncio.to_thread(core_inst.compute_full_state, None, False, False)
-                        if has_sub:
-                            await self.broadcast(state, symbol=sym_name)
-                    elif has_sub:
-                        await self.broadcast(
-                            {
-                                "type": "tick",
-                                "symbol": sym_name,
-                                "timeframe": core_inst.timeframe,
-                                "bar": tick,
-                                "active_order": core_inst.order_manager.get_active_order_dict(float(tick["c"])),
-                                "source": core_inst.last_state.get("data_source", "live"),
-                            },
-                            symbol=sym_name,
-                        )
 
-                # Periodic autonomous setup scan: evaluate setups every 2-8 seconds when auto trading is ON
-                is_rapid_on = bool((core_inst.config.get("rapid_fire_test") or {}).get("enabled", False))
-                scan_mod = 4 if is_rapid_on else (6 if core_inst.trading_style == "micro_scalp" else 10)
-                should_scan = (
-                    core_inst.ea_bridge.auto_trading_enabled
-                    and (is_rapid_on or not core_inst.order_manager.has_active_order())
-                    and (loop_counter % scan_mod == 0)
-                    and not self._is_computing.get(sym_name, False)
-                )
-                if should_scan:
-                    self._is_computing[sym_name] = True
-                    try:
-                        state = await asyncio.to_thread(core_inst.compute_full_state, None, False, False)
-                        if has_sub:
-                            await self.broadcast(state, symbol=sym_name)
-                    except Exception as e:
-                        logger.warning(f"Autonomous periodic evaluation failed for {sym_name}: {e}")
-                    finally:
-                        self._is_computing[sym_name] = False
+                    # Periodic autonomous setup scan: evaluate setups every 2-8 seconds when auto trading is ON
+                    is_rapid_on = bool((core_inst.config.get("rapid_fire_test") or {}).get("enabled", False))
+                    scan_mod = 4 if is_rapid_on else (6 if core_inst.trading_style == "micro_scalp" else 10)
+                    should_scan = (
+                        core_inst.ea_bridge.auto_trading_enabled
+                        and (is_rapid_on or not core_inst.order_manager.has_active_order())
+                        and (loop_counter % scan_mod == 0)
+                        and not self._is_computing.get(sym_name, False)
+                    )
+                    if should_scan:
+                        self._is_computing[sym_name] = True
+                        try:
+                            state = await asyncio.to_thread(core_inst.compute_full_state, None, False, False)
+                            if has_sub:
+                                await self.broadcast(state, symbol=sym_name)
+                        except Exception as e:
+                            logger.warning(f"Autonomous periodic evaluation failed for {sym_name}: {e}")
+                        finally:
+                            self._is_computing[sym_name] = False
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Tick loop unexpected error: {e}", exc_info=True)
+                await asyncio.sleep(1.0)
 
     async def handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -3026,6 +3390,12 @@ class AssistantServer:
             cached_bars = (target_core.hub.cached_bars_by_tf.get(target_core.timeframe) or [])
             ref_px = float(cached_bars[-1].get("c")) if cached_bars and cached_bars[-1].get("c") else None
             info = target_core.ea_bridge.record_heartbeat(payload, reference_feed_price=ref_px)
+            if not self._mt5_was_connected:
+                self._mt5_was_connected = True
+                if self.telegram:
+                    self.telegram.notify_mt5_connection(
+                        True, f"Server: {info.get('server')}, Broker: {info.get('broker')}"
+                    )
             # Sync balance / equity, live spread & auto-calibrated broker offset
             if info.get("equity") and float(info["equity"]) > 0:
                 target_core.config["account_balance"] = float(info["equity"])
@@ -3052,12 +3422,34 @@ class AssistantServer:
                     "time": int(time.time()),
                     "ts": int(time.time()),
                 }
-            # Reconcile tracked orders against MT5 open positions & pending orders
+            # Reconcile tracked orders against MT5 open positions & pending orders (and auto-adopt Manual MT5 orders!)
             target_core.order_manager.reconcile_mt5_positions(
                 open_positions=info.get("open_positions") or [],
                 pending_orders=info.get("pending_orders") or [],
                 current_price=float(info.get("price") or 0.0),
+                adopt_external=True,
+                expected_symbol=target_core.symbol,
             )
+            # Fast Heartbeat Protection Pass: immediately evaluate Ratchet SL / Dynamic TP Compression / Reversal Harvest
+            # using real MT5 net floating profit and enqueue MODIFY_ORDER / CLOSE_ORDER for the EA's next 100ms poll!
+            if target_core.order_manager.has_active_order() and float(info.get("price") or 0.0) > 0.0:
+                hb_px = float(info["price"])
+                hb_is_btc = "BTC" in str(target_core.symbol).upper()
+                target_core.order_manager.update_price_tick(
+                    current_price=hb_px,
+                    high=hb_px,
+                    low=hb_px,
+                    ts=int(time.time()),
+                    contract_size=1.0 if hb_is_btc else 100.0,
+                    config=target_core.config,
+                    symbol=target_core.symbol,
+                    market_context=(
+                        {"structure": target_core.last_state.get("structure"), "smc": target_core.last_state.get("smc")}
+                        if target_core.last_state else None
+                    ),
+                    mt5_open_positions=info.get("open_positions") or [],
+                )
+                target_core.dispatch_pending_order_actions()
             # Broadcast lightweight telemetry so web UI sees live MT5 status immediately without resetting chart
             ea_status_msg = {
                 "type": "ea_heartbeat",
@@ -3089,6 +3481,19 @@ class AssistantServer:
             target_core = self.get_core(ea_sym)
             rec = target_core.ea_bridge.record_execution(payload)
             target_core.order_manager.bind_execution_report(rec)
+            if (
+                rec.get("status") == "FILLED"
+                and rec.get("order_type") == "MARKET"
+                and self.telegram
+                and TelegramNotifier._is_valid_mt5_ticket(rec.get("ticket"))
+            ):
+                matched_ord = next(
+                    (o for o in target_core.order_manager.active_orders
+                     if (rec.get("ticket") and str(o.get("broker_ticket") or "") == str(rec.get("ticket")))
+                     or (rec.get("signal_id") and o.get("order_id") == rec.get("signal_id"))),
+                    None
+                )
+                self.telegram.notify_order_opened(matched_ord or rec)
             await self.send_http_json(writer, 200, {"status": "ok", "execution": rec})
 
             async def _bg_exec_update(tc=target_core):
@@ -3110,6 +3515,10 @@ class AssistantServer:
                 new_val = target_core.ea_bridge.toggle_auto_trading()
             else:
                 new_val = target_core.ea_bridge.set_auto_trading(bool(req_enable))
+            target_core.config.setdefault("auto_trading", {})["enabled"] = new_val
+            target_core.save_config()
+            if self.telegram:
+                self.telegram.notify_auto_trading_toggle(new_val)
             await self.send_http_json(
                 writer,
                 200,
@@ -3217,6 +3626,8 @@ class AssistantServer:
             target_core = self.get_core(sym)
             req_enable = payload.get("enabled")
             new_val = target_core.toggle_rapid_fire_mode(req_enable)
+            if self.telegram:
+                self.telegram.notify_rapid_scalp_toggle(new_val)
             state = await asyncio.to_thread(target_core.compute_full_state)
             await self.broadcast(state, symbol=target_core.symbol)
             await self.send_http_json(
@@ -3240,6 +3651,35 @@ class AssistantServer:
             sym = (query.get("symbol") or ["XAUUSD"])[0]
             target_core = self.get_core(sym)
             await self.send_http_json(writer, 200, target_core.ea_bridge.get_status_dict())
+            return
+
+        if path == "/api/telegram/test" and method in ("GET", "POST"):
+            res = self.telegram.send_test_message()
+            await self.send_http_json(writer, 200 if res.get("ok") else 400, res)
+            return
+
+        if path == "/api/telegram/config" and method == "GET":
+            await self.send_http_json(writer, 200, self.telegram.get_public_config())
+            return
+
+        if path == "/api/telegram/config" and method == "POST":
+            payload = safe_json_loads(body_bytes)
+            cur_tg = self.core.config.setdefault("telegram", {})
+            if "enabled" in payload:
+                cur_tg["enabled"] = bool(payload["enabled"])
+            if "bot_token" in payload and str(payload["bot_token"]).strip() != "":
+                cur_tg["bot_token"] = str(payload["bot_token"]).strip()
+            if "chat_id" in payload:
+                cur_tg["chat_id"] = str(payload["chat_id"]).strip()
+            if "events" in payload and isinstance(payload["events"], dict):
+                cur_tg.setdefault("events", {}).update(payload["events"])
+            save_config(self.core.config)
+            self.telegram.reload_config(self.core.config)
+            if self.telegram.is_configured():
+                self.telegram.start_polling(state_provider=lambda: self.get_latest_system_state())
+            else:
+                self.telegram.stop_polling()
+            await self.send_http_json(writer, 200, {"status": "ok", "telegram": self.telegram.get_public_config()})
             return
 
         rel_path = "index.html" if path in ("/", "", "/btc", "/btc.html") else path.lstrip("/")
@@ -3353,9 +3793,13 @@ class AssistantServer:
         print("🚀 KAIROS-79 (Precision Gold Intelligence & MT5 Execution System) Online")
         print(f"🟡 Gold (XAU/USD) Dashboard:  http://localhost:{self.port}/")
         print(f"🌐 Web Dashboard (LAN/VPS):  http://{lan_ip}:{self.port}")
+        print(f"📱 Remote Tailscale URL:     http://{self.telegram.tailscale_ip}:{self.port}/")
         print(f"🤖 MT5 EA Bridge URL:        http://{lan_ip}:{self.port} (or http://127.0.0.1:{self.port})")
+        print(f"📲 Telegram Notifications:   {'Enabled' if self.telegram.is_configured() else 'Disabled / Ready for token'}")
         print(f"Active Data Feed:            {self.core.last_state.get('data_source') if self.core.last_state else 'initializing'}")
         print("=" * 64)
+        if self.telegram and self.telegram.is_configured():
+            self.telegram.notify_server_online()
         loop = asyncio.get_running_loop()
         def _win_exc_handler(l, context):
             exc = context.get("exception")
@@ -3372,6 +3816,8 @@ class AssistantServer:
         except Exception as e:
             logger.error(f"Server serve error: {e}", exc_info=True)
         finally:
+            if self.telegram:
+                self.telegram.stop_polling()
             tick_task.cancel()
             tv_task.cancel()
             ws_task.cancel()

@@ -515,13 +515,39 @@ class OnlineTradeMemoryTrainer:
             conf_delta = min(conf_delta, -10)
             lot_mult = min(lot_mult, 0.72)
 
+        # Smart Veto Gate: Hard-block chronically losing entry combos (>= 5 real trades)
+        now_ts = int(time.time())
+        c_raw_win_rate = (c_wins / c_total) if c_total > 0 else 0.50
+        last_combo_ts = int(cst.get("last_ts") or 0) if cst else 0
+        is_stale_24h = (last_combo_ts > 0 and (now_ts - last_combo_ts) >= 86400)
+        base_conf_in = int(trade_setup.get("confluence_score") or 65)
+        c_sig = trade_setup.get("candle_signal") or {}
+        c_str_in = int(c_sig.get("strength") or 0)
+        elite_retest_ok = bool(is_stale_24h and base_conf_in >= 88 and c_str_in >= 85)
+
+        rule_a_low_wr = (c_total >= 5 and c_raw_win_rate < 0.40 and c_net_usd < 0.0)
+        rule_b_bleeding = (c_total >= 6 and c_raw_win_rate <= 0.50 and c_net_usd <= -5.00 and blended_prob < 0.48)
+        smart_veto = bool((rule_a_low_wr or rule_b_bleeding) and not elite_retest_ok)
+        veto_reason_th = ""
+
         if self.total_trained_trades < 3:
             conf_delta = 0
             lot_mult = 1.0
+            smart_veto = False
             risk_level = "LEARNING"
             insight_th = (
                 f"🧠 AI Memory กำลังสะสมข้อมูลเรียนรู้ ({self.total_trained_trades}/3 ไม้แรก) — ใช้ค่ามาตรฐาน 1.00x"
             )
+        elif smart_veto:
+            conf_delta = min(conf_delta, -15)
+            lot_mult = min(lot_mult, 0.60)
+            risk_level = "VETO_BLOCKED"
+            veto_reason_th = (
+                f"🛑 AI Memory Smart Veto บล็อกอัตโนมัติ [{combo_label_th}]: "
+                f"สถิติจริงชนะ {c_wins}/{c_total} ({c_raw_win_rate * 100:.0f}%, Net ${c_net_usd:+.2f}) "
+                f"— งดออกไม้ในรูปแบบที่แพ้ซ้ำซากจนกว่าสภาวะตลาดจะเปลี่ยน"
+            )
+            insight_th = veto_reason_th
         elif conf_delta <= -6 or (c_losses >= 3 and combo_bayes_prob < 0.40):
             risk_level = "HIGH_CAUTION"
             insight_th = (
@@ -547,9 +573,12 @@ class OnlineTradeMemoryTrainer:
             "ai_win_prob_pct": round(blended_prob * 100.0, 1),
             "model_win_prob_pct": round(model_prob * 100.0, 1),
             "combo_bayes_win_pct": round(combo_bayes_prob * 100.0, 1),
+            "combo_raw_win_pct": round(c_raw_win_rate * 100.0, 1),
             "confluence_delta": conf_delta,
             "lot_multiplier": lot_mult,
             "risk_level": risk_level,
+            "smart_veto": smart_veto,
+            "veto_reason_th": veto_reason_th,
             "maturity_pct": round(maturity * 100.0, 0),
             "total_trained_trades": self.total_trained_trades,
             "combo_key": combo_key,
@@ -595,6 +624,12 @@ class OnlineTradeMemoryTrainer:
             ew = float(c.get("eff_wins", w))
             el = float(c.get("eff_losses", l))
             b_wr = round(((ew + self.PRIOR_ALPHA) / (ew + el + self.PRIOR_ALPHA + self.PRIOR_BETA)) * 100.0, 1)
+            net_c = round(float(c.get("net_pnl_usd", 0.0)), 2)
+            raw_wr_f = w / tot_c
+            is_vetoed = bool(
+                (tot_c >= 5 and raw_wr_f < 0.40 and net_c < 0.0)
+                or (tot_c >= 6 and raw_wr_f <= 0.50 and net_c <= -5.00 and b_wr < 48.0)
+            )
             combos_enriched.append(
                 {
                     "combo_key": c.get("combo_key"),
@@ -602,9 +637,10 @@ class OnlineTradeMemoryTrainer:
                     "wins": w,
                     "losses": l,
                     "total": tot_c,
-                    "raw_win_pct": round((w / tot_c) * 100.0, 1),
+                    "raw_win_pct": round(raw_wr_f * 100.0, 1),
                     "bayes_win_pct": b_wr,
-                    "net_pnl_usd": round(float(c.get("net_pnl_usd", 0.0)), 2),
+                    "net_pnl_usd": net_c,
+                    "smart_vetoed": is_vetoed,
                     "last_bkk": c.get("last_bkk", "—"),
                 }
             )
@@ -633,6 +669,7 @@ class OnlineTradeMemoryTrainer:
         top_neg_features = sorted([f for f in feat_list if f["weight"] < -0.02], key=lambda x: x["weight"])[:4]
         top_pos_features = sorted([f for f in feat_list if f["weight"] > 0.02], key=lambda x: -x["weight"])[:4]
 
+        vetoed_list = [c for c in combos_enriched if c.get("smart_vetoed")]
         return {
             "total_trained_trades": total,
             "total_wins": self.total_wins,
@@ -641,6 +678,8 @@ class OnlineTradeMemoryTrainer:
             "total_net_pnl_usd": round(self.total_net_pnl_usd, 2),
             "maturity_pct": maturity_pct,
             "last_trained_bkk": self.last_trained_bkk,
+            "vetoed_combos_count": len(vetoed_list),
+            "vetoed_combos": vetoed_list,
             "top_losing_patterns": top_losing,
             "top_winning_patterns": top_winning,
             "top_negative_features": top_neg_features,

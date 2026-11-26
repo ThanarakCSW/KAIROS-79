@@ -129,6 +129,11 @@ class EABridgeManager:
         poll_active = (self.last_poll_ts > 0) and ((now - self.last_poll_ts) <= self.heartbeat_timeout_sec)
         return hb_active or poll_active
 
+    @property
+    def connected(self) -> bool:
+        """Alias for is_connected property."""
+        return self.is_connected
+
     def record_poll(self) -> None:
         """Record live polling activity from MT5 EA."""
         self.last_poll_ts = time.time()

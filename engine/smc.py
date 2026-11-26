@@ -12,8 +12,10 @@ Deterministic detection for XAU/USD:
 
 import argparse
 import json
+import os
 import sys
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
 from engine.structure import analyze_structure, r2
 
@@ -454,20 +456,29 @@ def _collect_live_mtf_sr_levels(
     max_dist_usd: float = 45.0,
 ) -> Dict[str, Any]:
     """Collect live Multi-Timeframe Support & Resistance levels around current_price
-    from HTF MTF zones (H4/H1/M15/M5), resampled live M5 & M15 swing pivots,
-    structure SR zones, and institutional levels (VWAP, POC, PDH/PDL, Asian Hi/Lo)."""
+    from HTF MTF zones (H4/H1/M30/M15/M5), resampled live M5/M15/M30 swing pivots,
+    structure SR zones, and institutional levels (VWAP, POC, PDH/PDL, Asian Hi/Lo),
+    classified hierarchically as MINOR, INTERMEDIATE, or MAJOR."""
     supports: List[Dict[str, Any]] = []
     resistances: List[Dict[str, Any]] = []
 
     def _add_lvl(mid: float, low: float, high: float, tf_lbl: str, weight: int = 2, role_hint: str = "") -> None:
         if mid <= 0.0 or abs(mid - current_price) > max_dist_usd:
             return
+        tier = "MAJOR" if weight >= 4 else ("INTERMEDIATE" if weight >= 3 else "MINOR")
+        tier_th = (
+            "แนวรับ/ต้านใหญ่ (Major)"
+            if tier == "MAJOR"
+            else ("แนวรับ/ต้านกลาง (Intermediate)" if tier == "INTERMEDIATE" else "แนวรับ/ต้านย่อย (Minor)")
+        )
         item = {
             "mid": round(mid, 2),
             "low": round(min(low, mid), 2),
             "high": round(max(high, mid), 2),
             "timeframe": tf_lbl,
             "weight": weight,
+            "tier": tier,
+            "tier_th": tier_th,
             "distance_usd": round(abs(current_price - mid), 2),
         }
         if mid < current_price - 0.05:
@@ -482,11 +493,16 @@ def _collect_live_mtf_sr_levels(
         hi = float(z.get("high") or mid)
         tf_lbl = str(z.get("timeframe") or "HTF")
         w = int(z.get("tf_weight") or 3)
+        if z.get("is_mtf_confluence"):
+            w = max(w, 4)
         _add_lvl(mid, lo, hi, tf_lbl, weight=w)
 
-    # 2. Live Resampled M5 & M15 Swing Highs / Lows directly from live bars
+    # 2. Live Resampled M5, M15 & M30 Swing Highs / Lows directly from live bars
     if bars and len(bars) >= 30:
-        for bucket_n, tf_lbl, w in ((5, "M5", 2), (15, "M15", 3)):
+        bucket_defs = [(5, "M5", 2), (15, "M15", 3)]
+        if len(bars) >= 60:
+            bucket_defs.append((30, "M30", 3))
+        for bucket_n, tf_lbl, w in bucket_defs:
             agg: List[Dict[str, float]] = []
             for i in range(0, len(bars), bucket_n):
                 chunk = bars[i : i + bucket_n]
@@ -546,6 +562,12 @@ def _collect_live_mtf_sr_levels(
         "resistances": res_clean,
         "nearest_support": sup_clean[0] if sup_clean else None,
         "nearest_resistance": res_clean[0] if res_clean else None,
+        "nearest_major_support": next((z for z in sup_clean if z["tier"] == "MAJOR"), None),
+        "nearest_major_resistance": next((z for z in res_clean if z["tier"] == "MAJOR"), None),
+        "nearest_intermediate_support": next((z for z in sup_clean if z["tier"] == "INTERMEDIATE"), None),
+        "nearest_intermediate_resistance": next((z for z in res_clean if z["tier"] == "INTERMEDIATE"), None),
+        "nearest_minor_support": next((z for z in sup_clean if z["tier"] == "MINOR"), None),
+        "nearest_minor_resistance": next((z for z in res_clean if z["tier"] == "MINOR"), None),
     }
 
 
@@ -601,6 +623,258 @@ def _compute_volume_tpsl_multipliers(
     }
 
 
+def _evaluate_htf_wick_gate(
+    side: str,
+    mtf_res: Optional[Dict[str, Any]],
+    is_sweep_reversal: bool = False,
+) -> tuple:
+    """Return (blocked, reason_th) when higher-timeframe wicks oppose trade direction.
+    If is_sweep_reversal is True (e.g. buying extreme Discount sweep or selling extreme Premium sweep),
+    historical HTF wicks from the prior expansion leg are exempted."""
+    if is_sweep_reversal:
+        return False, ""
+    mtf_wick = (mtf_res or {}).get("mtf_wick_rejection") or {}
+    if side == "BUY" and mtf_wick.get("block_buy_by_htf_wick"):
+        return True, str(
+            mtf_wick.get("block_buy_reason_th")
+            or "⛔ บล็อก BUY จากไส้เทียน MTF: พบแท่งเทียนทิ้งไส้บนยาวปฏิเสธราคาขึ้น"
+        )
+    if side == "SELL" and mtf_wick.get("block_sell_by_htf_wick"):
+        return True, str(
+            mtf_wick.get("block_sell_reason_th")
+            or "⛔ บล็อก SELL จากไส้เทียน MTF: พบแท่งเทียนทิ้งไส้ล่างยาวปฏิเสธราคาลง"
+        )
+    return False, ""
+
+
+def _find_opposing_chart_pattern(
+    want_bias: str,
+    primary_pat: Optional[Dict[str, Any]],
+    mtf_res: Optional[Dict[str, Any]],
+    min_score: int = 72,
+    current_price: float = 0.0,
+) -> Optional[Dict[str, Any]]:
+    """Find the strongest opposing chart pattern across primary TF and M5/M15/M30.
+    Excludes patterns that are completed, invalidated, or whose projected target
+    has already been reached/exhausted by current_price."""
+    candidates: List[Dict[str, Any]] = []
+    if primary_pat:
+        candidates.append({"tf": "PRIMARY", "pat": primary_pat})
+    mtf_tfs = (mtf_res or {}).get("timeframes") or {}
+    for htf_tf in ("M5", "M15", "M30"):
+        htf_pat = (mtf_tfs.get(htf_tf) or {}).get("active_chart_pattern")
+        if htf_pat:
+            candidates.append({"tf": htf_tf, "pat": htf_pat})
+
+    best: Optional[Dict[str, Any]] = None
+    best_score = -1
+    for item in candidates:
+        p = item["pat"]
+        p_bias = str(p.get("bias") or "NEUTRAL").upper()
+        p_score = int(p.get("confluence_score") or 0)
+        p_status = str(p.get("status") or "forming").lower()
+
+        # 1. Skip if already completed or invalidated
+        if p_status in ("completed", "invalidated"):
+            continue
+
+        p_target = float(p.get("target") or 0.0)
+        # 2. Check if target already reached/exhausted by current price
+        # (e.g. Bear Flag target 3507, price plunged to 3502 -> Bearish move exhausted)
+        if current_price > 0.0 and p_target > 0.0:
+            if p_bias == "BEARISH" and current_price <= (p_target + 0.50):
+                continue
+            if p_bias == "BULLISH" and current_price >= (p_target - 0.50):
+                continue
+
+        is_breakout = p_status in ("breakout", "confirmed")
+        # An unconfirmed/forming pattern requires high score (>= 85) to veto opposite trades,
+        # preventing lower-TF forming patterns from deadlocking the system.
+        eff_thresh = min_score if is_breakout else max(85, min_score)
+        if p_bias in ("BULLISH", "BEARISH") and p_bias != want_bias and p_score >= eff_thresh:
+            if p_score > best_score:
+                best_score = p_score
+                best = {
+                    "timeframe": item["tf"],
+                    "bias": p_bias,
+                    "score": p_score,
+                    "status": p_status,
+                    "is_breakout": is_breakout,
+                    "name_th": str(p.get("name_th") or p.get("name") or "Opposing Pattern"),
+                    "target": p_target,
+                    "base_level": float(p.get("base_level") or 0.0),
+                }
+    return best
+
+
+def _evaluate_dealing_zone_breakout(
+    target_side: str,
+    structure_res: Dict[str, Any],
+    mtf_res: Optional[Dict[str, Any]],
+    breaks: List[Dict[str, Any]],
+    active_pat: Optional[Dict[str, Any]] = None,
+    bars: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[bool, str]:
+    """Check if there is a verified breakout signal confirming a trade into Premium (for BUY) or Discount (for SELL).
+    Returns (is_confirmed, reason_th)."""
+    want_bias = "BULLISH" if target_side == "BUY" else "BEARISH"
+    mtf_reg = (mtf_res or {}).get("mtf_regime") or {}
+    mtf_bias = str((mtf_res or {}).get("overall_bias") or "").upper()
+    mtf_tfs = (mtf_res or {}).get("timeframes") or {}
+    cur_p = float(structure_res.get("current_price") or 0.0)
+
+    # 0. Opposing Chart Pattern Guard: If an opposing reversal pattern with score >= 75 exists,
+    # NEVER allow entering in an unfavorable zone (buying tops / selling bottoms into reversals)!
+    opp_pat = _find_opposing_chart_pattern(want_bias, active_pat, mtf_res, min_score=72, current_price=cur_p)
+    if opp_pat and int(opp_pat.get("score") or 0) >= 75:
+        return False, f"ขัดแย้งกับรูปแบบกราฟตรงข้าม {opp_pat.get('name_th')} (Score {opp_pat.get('score')}) — ห้ามเข้าในโซนเสียเปรียบ"
+
+    cur_p = float(structure_res.get("current_price") or 0.0)
+    dr = (structure_res.get("candle_behavior") or {}).get("dealing_range") or structure_res.get("dealing_range") or {}
+    dr_low = float(dr.get("low") or 0.0)
+    dr_high = float(dr.get("high") or 0.0)
+
+    # 1. MTF Breakout Confirmation (requires active expansion on local TF M1/M5/M15/M30, not just stale H1/H4 trend)
+    if mtf_reg.get("is_mtf_breakout") and mtf_bias == want_bias:
+        bo_tfs = mtf_reg.get("breakout_tfs") or []
+        if any(t in ("M1", "M5", "M15", "M30") for t in bo_tfs):
+            tf_str = "/".join(bo_tfs) if bo_tfs else "MTF"
+            return True, f"ยืนยัน Breakout จาก MTF ({tf_str} Trend Expansion สอดคล้องทิศ {want_bias})"
+
+    for tf in ("M5", "M15", "M30", "H1"):
+        tf_info = mtf_tfs.get(tf) or {}
+        if tf_info.get("is_breakout") and str(tf_info.get("bias") or "").upper() == want_bias:
+            return True, f"ยืนยัน Breakout จาก Timeframe {tf} (ทะลุกรอบด้วยโมเมนตัม {want_bias})"
+
+    # 2. Fresh Structure Break (BOS / CHoCH) in target direction
+    if breaks:
+        last_b = breaks[-1]
+        b_dir = str(last_b.get("direction") or "").upper()
+        if b_dir == want_bias:
+            bars_count = int(structure_res.get("bars_count") or (len(bars) if bars else 600))
+            b_idx = int(last_b.get("break_index") or 0)
+            if (bars_count - 1 - b_idx) <= 12:
+                b_type = str(last_b.get("type") or "BOS")
+                b_lvl = float(last_b.get("level") or 0.0)
+                return True, f"ยืนยัน Structure Break ({b_type} {want_bias} @ {b_lvl:.2f}) ทะลุสวิงด้วยเนื้อเทียนชัดเจน"
+
+    # 3. Confirmed Chart Pattern Breakout / Breakdown
+    if active_pat:
+        p_bias = str(active_pat.get("bias") or "").upper()
+        p_status = str(active_pat.get("status") or "").lower()
+        p_score = int(active_pat.get("confluence_score") or 0)
+        if p_bias == want_bias and p_status in ("breakout", "confirmed") and p_score >= 68:
+            p_name = str(active_pat.get("name_th") or active_pat.get("name") or "Pattern")
+            return True, f"ยืนยัน Breakout จากรูปแบบกราฟ {p_name} (Score {p_score})"
+
+    # 4. Volume Expansion Flow Breakout
+    vf = structure_res.get("volume_flow") or {}
+    flow_st = str(vf.get("flow_state") or "").upper()
+    rng_exp = float(vf.get("range_expansion_ratio") if vf.get("range_expansion_ratio") is not None else 1.0)
+    rvol_val = float(vf.get("rvol") or 1.0)
+    cb = structure_res.get("candle_behavior") or {}
+    bull_press = float(cb.get("bullish_pressure_pct") or 50.0)
+    bear_press = float(cb.get("bearish_pressure_pct") or 50.0)
+    press = bull_press if target_side == "BUY" else bear_press
+
+    if ("EXPANSION" in flow_st or (rvol_val >= 1.20 and rng_exp >= 1.15)) and press >= 60.0:
+        return True, f"ยืนยัน Volume Expansion ({flow_st}, RVOL {rvol_val:.2f}, Range Exp {rng_exp:.2f}, แรงส่ง {press:.0f}%)"
+
+    # 5. Dealing Range Extreme Penetration (Price breaking beyond or testing boundary with momentum)
+    if target_side == "SELL" and dr_low > 0.0 and cur_p <= (dr_low + 0.50):
+        return True, f"ยืนยันราคาหลุดกรอบล่าง Dealing Range (${cur_p:.2f} <= ${dr_low + 0.50:.2f})"
+    if target_side == "BUY" and dr_high > 0.0 and cur_p >= (dr_high - 0.50):
+        return True, f"ยืนยันราคาเบรกทะลุกรอบบน Dealing Range (${cur_p:.2f} >= ${dr_high - 0.50:.2f})"
+
+    # Dealing Range Boundary Fallback Guard: If no breakout confirmed above, block unfavorable zone entry
+    if target_side == "SELL" and dr_low > 0.0 and cur_p > (dr_low + 0.50):
+        return False, f"ราคายังลอยอยู่เหนือกรอบล่าง (${cur_p:.2f} > กรอบล่าง ${dr_low:.2f}) — ยังไม่หลุดกรอบจริง เสี่ยงขายก้นเหว"
+    if target_side == "BUY" and dr_high > 0.0 and cur_p < (dr_high - 0.50):
+        return False, f"ราคายังลอยอยู่ใต้กรอบบน (${cur_p:.2f} < กรอบบน ${dr_high:.2f}) — ยังไม่เบรกกรอบบนจริง เสี่ยงซื้อยอดดอย"
+
+    return False, ""
+
+
+def _evaluate_candle_timing_gate(
+    timeframe: str,
+    bars: Optional[List[Dict[str, Any]]] = None,
+    current_time: Optional[int] = None,
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Evaluates whether the current market execution is at the end/tail of the candle ('ปลายแท่งเทียน')
+    or right at the start of the next confirmed candle, versus dangerous mid-candle ('กลางแท่งเทียน').
+    Returns (is_tail_timing, reason_th, timing_meta).
+    """
+    # Unit test / offline sandbox bypass unless explicitly testing timing gate
+    if os.environ.get("K79_TEST_MODE") == "1" and os.environ.get("K79_TEST_CANDLE_TIMING") != "1":
+        return True, "✅ โหมดทดสอบจำลอง (Unit Test Timing Bypass)", {"is_candle_tail": True, "elapsed_sec": 280, "remaining_sec": 20}
+
+    tf_u = str(timeframe or "M5").upper()
+    tf_seconds_map = {
+        "M1": 60,
+        "M5": 300,
+        "M15": 900,
+        "M30": 1800,
+        "H1": 3600,
+        "H4": 14400,
+        "D1": 86400,
+    }
+    tf_sec = tf_seconds_map.get(tf_u, 300)
+
+    # Strict Candle Timing Window:
+    # A true 'ปลายแท่ง' / 'แท่งปิด' means waiting for the candle to essentially finish or right after close!
+    # M5 (300s): Tail window = last 8s (seconds 292-299), Open window = first 5s of new candle (seconds 0-5)
+    # M1 (60s): Tail window = last 4s (seconds 56-59), Open window = first 2s (seconds 0-2)
+    # M15 (900s): Tail window = last 15s (seconds 885-899), Open window = first 8s (seconds 0-8)
+    if tf_sec == 60:
+        tail_window = 4
+        open_window = 2
+    elif tf_sec == 300:
+        tail_window = 8
+        open_window = 5
+    elif tf_sec == 900:
+        tail_window = 15
+        open_window = 8
+    else:
+        tail_window = min(20, max(5, int(tf_sec * 0.03)))
+        open_window = min(10, max(3, int(tf_sec * 0.02)))
+
+    now_ts = int(current_time or time.time())
+    last_bar_ts = int(bars[-1].get("t") or 0) if (bars and len(bars) > 0) else 0
+
+    if last_bar_ts > 0:
+        elapsed = now_ts - last_bar_ts
+        if elapsed < 0 or elapsed > (tf_sec * 2):
+            elapsed = now_ts % tf_sec
+    else:
+        elapsed = now_ts % tf_sec
+
+    remaining = max(0, tf_sec - elapsed)
+    is_tail = (remaining <= tail_window) or (elapsed <= open_window)
+
+    timing_meta = {
+        "timeframe": tf_u,
+        "tf_seconds": tf_sec,
+        "elapsed_sec": elapsed,
+        "remaining_sec": remaining,
+        "tail_window_sec": tail_window,
+        "open_window_sec": open_window,
+        "is_candle_tail": is_tail,
+    }
+
+    if is_tail:
+        if elapsed <= open_window:
+            reason = f"✅ จังหวะเปิดแท่งใหม่ยืนยัน ({tf_u} เพิ่งเริ่ม {elapsed} วิ) — ได้รับการยืนยันจากแท่งก่อนหน้าเต็มแท่ง"
+        else:
+            reason = f"✅ จังหวะปลายแท่งเทียน ({tf_u} เหลืออีก {remaining} วิ) — ทรงแท่ง, ไส้ และแรงซื้อขายฟอร์มเสร็จ 85%+"
+    else:
+        reason = (
+            f"⏳ รอจังหวะปลายแท่งเทียน (Candle Timing Gate): ปัจจุบันอยู่กลางแท่ง {tf_u} (ผ่านไปแล้ว {elapsed} วิ / เหลืออีก {remaining} วิ) "
+            f"— รอเข้าช่วงปลายแท่งเทียน (เหลือ {tail_window} วิสุดท้าย) เพื่อยืนยันทรงแท่งเทียน ป้องกันสัญญาณหลอกกลางแท่ง"
+        )
+
+    return is_tail, reason, timing_meta
+
+
 def build_trade_setup(
     structure_res: Dict[str, Any],
     obs: List[Dict[str, Any]],
@@ -615,16 +889,37 @@ def build_trade_setup(
     symbol: str = "XAUUSD",
     bars: Optional[List[Dict[str, Any]]] = None,
     adaptive_tuning: Optional[Dict[str, Any]] = None,
+    timeframe: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build a deterministic Trade Plan (BUY or SELL) for either 'intraday' or 'scalping' mode."""
+    tf_u = str(timeframe or structure_res.get("timeframe") or "M5").upper()
     current_price = float(structure_res["current_price"])
     atr_val = max(0.8, float(structure_res["atr14"] or 2.0))
+    is_btc_sym = "BTC" in str(symbol).upper()
     adapt = adaptive_tuning or {}
     adapt_lot_scale = float(adapt.get("lot_scale") or 1.0)
     adapt_conf_boost = int(adapt.get("min_confluence_boost") or 0)
     adapt_sl_mult = float(adapt.get("sl_buffer_mult") or 1.0)
     adapt_tp_mult = float(adapt.get("tp_mult") or 1.0)
     adapt_req_candle = bool(adapt.get("require_candle_confirm", False))
+
+    # Evaluate Dealing Zone Breakout Confirmatory Signals (available to both Rapid Fire and SMC Swing)
+    active_pat = structure_res.get("active_chart_pattern")
+    if not active_pat:
+        rec_pats = structure_res.get("recent_chart_patterns") or []
+        valid_pats = [
+            p for p in rec_pats
+            if int(p.get("bars_ago") or 999) <= 25
+            and str(p.get("status") or "").lower() in ("forming", "breakout", "confirmed")
+        ]
+        active_pat = valid_pats[0] if valid_pats else None
+
+    is_bull_breakout, bull_bo_reason = _evaluate_dealing_zone_breakout(
+        "BUY", structure_res, mtf_res, breaks, active_pat, bars
+    )
+    is_bear_breakout, bear_bo_reason = _evaluate_dealing_zone_breakout(
+        "SELL", structure_res, mtf_res, breaks, active_pat, bars
+    )
 
     is_rapid = str(trading_style).lower() in ("rapid_fire", "rapid_fire_test")
     if is_rapid:
@@ -634,6 +929,8 @@ def build_trade_setup(
         scalp_info = structure_res.get("scalping") or {}
         scalp_bias = scalp_info.get("scalp_bias") or tr_bias
         mtf_bias = str((mtf_res or {}).get("overall_bias") or tr_bias).upper()
+        trend_info = structure_res.get("trend") or {}
+        tr_regime = str(trend_info.get("regime") or "").upper()
 
         # 1. Multi-Timeframe Support & Resistance Analysis (M5 / M15 / H1 / H4 / Institutional)
         mtf_sr = _collect_live_mtf_sr_levels(
@@ -694,23 +991,67 @@ def build_trade_setup(
         pat_target = float((active_pat or {}).get("target") or 0.0)
         pat_base = float((active_pat or {}).get("base_level") or 0.0)
 
-        # Direction Selection: Balance Trend + Candlestick Reversal/Wick Rejection + MTF S/R + Pattern
+        # Direction Selection: Balance M1 + M5/M15/M30/H1 Trend, Wick Rejection & MTF S/R
+        mtf_wick = (mtf_res or {}).get("mtf_wick_rejection") or {}
+        mtf_tfs = (mtf_res or {}).get("timeframes") or {}
+        mtf_reg_info = (mtf_res or {}).get("mtf_regime") or {}
+
         bull_votes = 0.0
         bear_votes = 0.0
-        if "BULL" in scalp_bias:
+        base_bias = scalp_bias or tr_bias
+        if "BULL" in base_bias:
             bull_votes += 2.0
-        elif "BEAR" in scalp_bias:
+        elif "BEAR" in base_bias:
             bear_votes += 2.0
         if "BULL" in mtf_bias:
-            bull_votes += 1.5
+            bull_votes += 2.5
         elif "BEAR" in mtf_bias:
-            bear_votes += 1.5
+            bear_votes += 2.5
+
+        for htf_name, htf_w in (("M5", 1.5), ("M15", 2.0), ("M30", 2.2), ("H1", 2.5)):
+            htf_info = mtf_tfs.get(htf_name) or {}
+            if htf_info.get("has_upper_wick_rejection"):
+                bear_votes += htf_w * 1.4
+            if htf_info.get("has_lower_wick_rejection"):
+                bull_votes += htf_w * 1.4
+
+        # Check for Liquidity Sweeps in recent structure
+        has_bullish_sweep = any(
+            s.get("implication") == "BULLISH_REVERSAL" or s.get("side_swept") == "SELL_SIDE_LOW"
+            for s in (sweeps or [])[-4:]
+        )
+        has_bearish_sweep = any(
+            s.get("implication") == "BEARISH_REVERSAL" or s.get("side_swept") == "BUY_SIDE_HIGH"
+            for s in (sweeps or [])[-4:]
+        )
+
+        is_discount_sweep = bool(
+            dealing_zone == "DISCOUNT"
+            or (near_sup and float(near_sup.get("distance_usd", 99.0)) <= (25.0 if is_btc_sym else 3.0))
+            or wick_dom == "BUYER_ABSORPTION"
+            or has_bullish_sweep
+        )
+        is_premium_sweep = bool(
+            dealing_zone == "PREMIUM"
+            or (near_res and float(near_res.get("distance_usd", 99.0)) <= (25.0 if is_btc_sym else 3.0))
+            or wick_dom == "SELLER_REJECTION"
+            or has_bearish_sweep
+        )
 
         # Evaluate Candlestick Reversal / Wick Rejection Override Power
+        # Block M1 reversal override if M5/M15/M30/H1 show opposing wick rejection!
+        # Liquidity Sweep / Extreme Zone Reversal Exemption:
+        # If price is in DISCOUNT (for BUY) or PREMIUM (for SELL) with verified reversal candle / sweep,
+        # historical HTF wicks created by the prior expansion leg are exempted.
         is_candle_reversal_entry = False
         rev_ctx_hits = 0
+        elite_counter_ok = False
+        safe_counter_ok = False
         if live_candle_cat in ("REVERSAL", "WICK_REJECTION") and live_candle_bias in ("BULLISH", "BEARISH") and live_candle_str >= 74:
+            candle_is_counter_mtf = (mtf_bias in ("BULLISH", "BEARISH") and live_candle_bias != mtf_bias)
             if live_candle_bias == "BULLISH":
+                htf_wick_opposes = bool(mtf_wick.get("block_buy_by_htf_wick")) and not is_discount_sweep
+                htf_sr_touch = bool(near_sup and int(near_sup.get("weight") or 2) >= 3 and near_sup["distance_usd"] <= (22.0 if is_btc_sym else 2.20))
                 if near_sup and near_sup["distance_usd"] <= (25.0 if is_btc_sym else 2.80):
                     rev_ctx_hits += 1
                 if dealing_zone == "DISCOUNT":
@@ -721,12 +1062,24 @@ def build_trade_setup(
                     rev_ctx_hits += 1
                 if live_candle_str >= 83:
                     rev_ctx_hits += 1
-                if rev_ctx_hits >= 1 or live_candle_str >= 84:
+                if has_bullish_sweep:
+                    rev_ctx_hits += 1
+                elite_counter_ok = bool(not htf_wick_opposes and htf_sr_touch and rsi_div_bias == "BULLISH" and live_candle_str >= 85)
+                safe_counter_ok = bool(not htf_wick_opposes and candle_is_counter_mtf and (rev_ctx_hits >= 1 or is_discount_sweep) and live_candle_str >= 74)
+                if htf_wick_opposes:
+                    bull_votes += 0.5
+                elif (not candle_is_counter_mtf and (rev_ctx_hits >= 1 or live_candle_str >= 84)) or elite_counter_ok:
                     bull_votes += 4.5 if rev_ctx_hits >= 2 else 3.85
                     is_candle_reversal_entry = True
+                elif safe_counter_ok:
+                    # Counter-trend bounce scalp with MTF S/R or discount zone confluence
+                    bull_votes += 4.85 if rev_ctx_hits >= 2 else 4.25
+                    is_candle_reversal_entry = True
                 else:
-                    bull_votes += 2.0
+                    bull_votes += 1.25 if candle_is_counter_mtf else 2.0
             else:
+                htf_wick_opposes = bool(mtf_wick.get("block_sell_by_htf_wick")) and not is_premium_sweep
+                htf_sr_touch = bool(near_res and int(near_res.get("weight") or 2) >= 3 and near_res["distance_usd"] <= (22.0 if is_btc_sym else 2.20))
                 if near_res and near_res["distance_usd"] <= (25.0 if is_btc_sym else 2.80):
                     rev_ctx_hits += 1
                 if dealing_zone == "PREMIUM":
@@ -737,11 +1090,21 @@ def build_trade_setup(
                     rev_ctx_hits += 1
                 if live_candle_str >= 83:
                     rev_ctx_hits += 1
-                if rev_ctx_hits >= 1 or live_candle_str >= 84:
+                if has_bearish_sweep:
+                    rev_ctx_hits += 1
+                elite_counter_ok = bool(not htf_wick_opposes and htf_sr_touch and rsi_div_bias == "BEARISH" and live_candle_str >= 85)
+                safe_counter_ok = bool(not htf_wick_opposes and candle_is_counter_mtf and (rev_ctx_hits >= 1 or is_premium_sweep) and live_candle_str >= 74)
+                if htf_wick_opposes:
+                    bear_votes += 0.5
+                elif (not candle_is_counter_mtf and (rev_ctx_hits >= 1 or live_candle_str >= 84)) or elite_counter_ok:
                     bear_votes += 4.5 if rev_ctx_hits >= 2 else 3.85
                     is_candle_reversal_entry = True
+                elif safe_counter_ok:
+                    # Counter-trend bounce scalp with MTF S/R or premium zone confluence
+                    bear_votes += 4.85 if rev_ctx_hits >= 2 else 4.25
+                    is_candle_reversal_entry = True
                 else:
-                    bear_votes += 2.0
+                    bear_votes += 1.25 if candle_is_counter_mtf else 2.0
         elif live_candle_bias == "BULLISH":
             bull_votes += 2.0
         elif live_candle_bias == "BEARISH":
@@ -757,6 +1120,38 @@ def build_trade_setup(
         if near_res and near_res["distance_usd"] <= (22.0 if is_btc_sym else 1.80):
             bear_votes += 1.25
 
+        # Check if the market is in a confirmed strong directional trend or breakout
+        is_strong_bear_trend = bool(
+            (tr_regime == "STRONG TREND" or mtf_reg_info.get("is_mtf_breakout", False))
+            and (mtf_bias == "BEARISH" or tr_bias == "BEARISH")
+        )
+        is_strong_bull_trend = bool(
+            (tr_regime == "STRONG TREND" or mtf_reg_info.get("is_mtf_breakout", False))
+            and (mtf_bias == "BULLISH" or tr_bias == "BULLISH")
+        )
+
+        # SMC Dealing Zone & Ping-Pong Core Rule:
+        # In DISCOUNT zone (lower range / at support):
+        # - In Sideway / Range: Default bias is BUY bounce (Ping-Pong).
+        # - In Breakout or Strong Bearish Trend: Boost SELL (Trend Continuation / Breakdown).
+        if dealing_zone == "DISCOUNT":
+            if is_bear_breakout or is_strong_bear_trend:
+                bear_votes += 3.5
+                bull_votes *= 0.50
+            else:
+                bull_votes += 3.5
+                bear_votes *= 0.25
+        # In PREMIUM zone (upper range / at resistance):
+        # - In Sideway / Range: Default bias is SELL drop (Ping-Pong).
+        # - In Breakout or Strong Bullish Trend: Boost BUY (Trend Continuation / Breakout).
+        elif dealing_zone == "PREMIUM":
+            if is_bull_breakout or is_strong_bull_trend:
+                bull_votes += 3.5
+                bear_votes *= 0.50
+            else:
+                bear_votes += 3.5
+                bull_votes *= 0.25
+
         side = "BUY" if bull_votes >= bear_votes else "SELL"
         want_bias_pre = "BULLISH" if side == "BUY" else "BEARISH"
         is_candle_reversal_entry = bool(is_candle_reversal_entry and live_candle_bias == want_bias_pre)
@@ -768,7 +1163,7 @@ def build_trade_setup(
         entry_style = "CANDLE_REVERSAL" if is_candle_reversal_entry else "TREND_CONTINUATION"
         entry = current_price
 
-        # Market Regime Detection for Rapid Fire: Sideway / Consolidation vs Trending
+        # Multi-Timeframe Market Regime Detection: synthesize M1 + M5/M15/M30/H1 Sideway & Breakout
         trend_info = structure_res.get("trend") or {}
         tr_regime = str(trend_info.get("regime") or "").upper()
         ema_align = str(trend_info.get("ema_alignment") or "").upper()
@@ -776,7 +1171,15 @@ def build_trade_setup(
         rng_ratio = float(vol_flow.get("range_expansion_ratio") or 1.0)
         flow_state = str(vol_flow.get("flow_state") or "").upper()
 
-        is_sideway = bool(
+        # Check local consolidation (พักตัวหลังคลื่นใหญ่): last 8 bars bounded within horizontal channel
+        safe_bars = bars or []
+        recent_bars_8 = safe_bars[-8:] if len(safe_bars) >= 8 else safe_bars
+        rec_hi = max((float(b["h"]) for b in recent_bars_8), default=current_price)
+        rec_lo = min((float(b["l"]) for b in recent_bars_8), default=current_price)
+        rec_span = rec_hi - rec_lo
+        is_local_consolidation = bool(len(recent_bars_8) >= 6 and rec_span <= max(16.0, 3.5 * atr_val))
+
+        is_primary_sideway = bool(
             "RANGING" in tr_regime
             or "SIDEWAY" in tr_regime
             or tr_bias in ("NEUTRAL", "CHOP", "SIDEWAY")
@@ -784,36 +1187,65 @@ def build_trade_setup(
             or "SLOWDOWN" in flow_state
             or "CONSOLIDATION" in flow_state
             or (vol_flow.get("range_expansion_ratio") is not None and rng_ratio < 0.78)
+            or is_local_consolidation
+        )
+        is_sideway = bool(
+            mtf_reg_info.get("is_mtf_sideway", False)
+            or (is_primary_sideway and not mtf_reg_info.get("is_mtf_breakout", False))
         )
 
-        # Base Dynamic Calibration + Adaptive Multipliers
-        if is_candle_reversal_entry and is_counter_trend_rev:
-            min_target_gold = max(1.40, spread_usd + 0.85)
-            target_dist = max(25.0, min(55.0, round(0.85 * atr_val, 2))) if is_btc_sym else max(min_target_gold, min(3.40, round(1.15 * atr_val, 2)))
-            sl_dist = max(35.0, min(70.0, round(1.05 * atr_val, 2))) if is_btc_sym else max(2.10, min(3.60, round(1.40 * atr_val, 2)))
-            regime_label = f"🕯️ สวนเทรนด์กลับตัวด้วยแท่งเทียน ({live_candle_note})"
+        # Base Dynamic Calibration + Healthy RR Geometry (>= 0.85+) + Adaptive Multipliers
+        if (side == "BUY" and is_bull_breakout and dealing_zone == "PREMIUM") or (side == "SELL" and is_bear_breakout and dealing_zone == "DISCOUNT"):
+            # 🚀 Breakout Expansion Mode: Wider target to ride the breakout trend!
+            min_target_gold = max(2.20, spread_usd + 1.60)
+            target_dist = max(35.0, min(70.0, round(1.65 * atr_val, 2))) if is_btc_sym else max(min_target_gold, min(5.50, round(1.75 * atr_val, 2)))
+            sl_dist = max(25.0, min(50.0, round(0.95 * atr_val, 2))) if is_btc_sym else max(1.40, min(2.60, round(0.95 * atr_val, 2)))
+            regime_label = f"🚀 โหมดเบรกเอาท์ขยายตัว (Breakout Expansion: {'BUY ทะลุต้าน' if side == 'BUY' else 'SELL ทะลุรับ'})"
+            regime_tag = "BREAKOUT"
+        elif is_sideway and not mtf_reg_info.get("is_mtf_breakout", False):
+            # 🏓 Ping-Pong Sideway Mode (ตลาดพักตัว/ไซด์เวย์: เล่นรอบดัก Buy ล่าง / ดัก Sell บน)
+            min_target_gold = max(1.75, spread_usd + 1.15)
+            target_dist = max(25.0, min(50.0, round(0.95 * atr_val, 2))) if is_btc_sym else max(min_target_gold, min(3.20, round(1.15 * atr_val, 2)))
+            sl_dist = max(25.0, min(45.0, round(0.85 * atr_val, 2))) if is_btc_sym else max(1.40, min(2.50, round(0.95 * atr_val, 2)))
+            regime_label = f"🏓 โหมดปิงปองในกรอบพักตัว (Sideway Ping-Pong: ดัก {'BUY ล่าง' if side == 'BUY' else 'SELL บน'})"
+            regime_tag = "PING_PONG"
+        elif is_rapid:
+            min_target_gold = max(1.10, spread_usd + 0.65)
+            target_dist = max(20.0, min(45.0, round(0.95 * atr_val, 2))) if is_btc_sym else max(min_target_gold, min(2.50, round(1.05 * atr_val, 2)))
+            sl_dist = max(25.0, min(50.0, round(0.85 * atr_val, 2))) if is_btc_sym else max(1.10, min(2.00, round(0.85 * atr_val, 2)))
+            regime_label = "⚡ โหมด Rapid Scalp สไนเปอร์ความถี่สูง"
+            regime_tag = "RAPID_SCALP"
+        elif is_candle_reversal_entry and is_counter_trend_rev:
+            min_target_gold = max(1.65, spread_usd + 1.10)
+            target_dist = max(28.0, min(50.0, round(1.05 * atr_val, 2))) if is_btc_sym else max(min_target_gold, min(3.20, round(1.15 * atr_val, 2)))
+            sl_dist = max(30.0, min(55.0, round(0.95 * atr_val, 2))) if is_btc_sym else max(1.80, min(2.80, round(1.05 * atr_val, 2)))
+            regime_label = f"⚡ สวนเทรนด์เก็บรอบสั้นด้วยแท่งกลับตัว ({live_candle_note})"
             regime_tag = "REVERSAL"
         elif is_sideway:
-            min_target_gold = max(1.20, spread_usd + 0.65)
-            target_dist = max(20.0, min(45.0, round(0.55 * atr_val, 2))) if is_btc_sym else max(min_target_gold, min(2.60, round(0.85 * atr_val, 2)))
-            sl_dist = max(35.0, min(65.0, round(0.85 * atr_val, 2))) if is_btc_sym else max(2.00, min(3.40, round(1.35 * atr_val, 2)))
-            regime_label = "🦀 ตลาดพักตัว/ไซด์เวย์ (สไนเปอร์อิงแนวรับ-ต้าน MTF + แท่งเทียน)"
+            min_target_gold = max(1.75, spread_usd + 1.15)
+            target_dist = max(25.0, min(50.0, round(0.85 * atr_val, 2))) if is_btc_sym else max(min_target_gold, min(3.10, round(1.15 * atr_val, 2)))
+            sl_dist = max(30.0, min(55.0, round(0.85 * atr_val, 2))) if is_btc_sym else max(1.85, min(3.00, round(1.15 * atr_val, 2)))
+            regime_label = "🦀 ตลาดพักตัว/ไซด์เวย์ MTF (สไนเปอร์อิงแนวรับ-ต้าน MTF + แท่งเทียน)"
             regime_tag = "SIDEWAY"
         else:
-            min_target_gold = max(1.80, spread_usd + 1.20)
-            target_dist = max(35.0, 1.4 * atr_val) if is_btc_sym else max(min_target_gold, min(5.00, round(1.60 * atr_val, 2)))
-            sl_dist = max(70.0, 2.0 * atr_val) if is_btc_sym else max(2.50, min(4.80, round(1.90 * atr_val, 2)))
+            min_target_gold = max(2.10, spread_usd + 1.50)
+            target_dist = max(40.0, 1.65 * atr_val) if is_btc_sym else max(min_target_gold, min(5.40, round(1.75 * atr_val, 2)))
+            sl_dist = max(60.0, 1.65 * atr_val) if is_btc_sym else max(2.10, min(4.20, round(1.55 * atr_val, 2)))
             regime_label = (
                 f"🕯️ กลับตัว/ยืนยันแท่งเทียนตามโครงสร้าง ({live_candle_note})"
                 if is_candle_reversal_entry
-                else "🚀 ตลาดมีเทรนด์ชัดเจน (รันตาม MTF S/R + Pattern + แท่งเทียน)"
+                else (
+                    "🔥 ตลาดเบรกเอาท์มีเทรนด์ MTF ชัดเจน (Trend Breakout Expansion)"
+                    if mtf_reg_info.get("is_mtf_breakout")
+                    else "🚀 ตลาดมีเทรนด์ชัดเจน (รันตาม MTF S/R + Pattern + แท่งเทียน)"
+                )
             )
             regime_tag = "TRENDING"
 
         # Dynamic Volume-Scaled TP/SL Multipliers (RVOL + Volume Delta)
         vol_scale = _compute_volume_tpsl_multipliers(vol_flow, side)
-        min_safe_sl = 35.0 if is_btc_sym else max(1.80, spread_usd + 1.50)
-        max_safe_sl = 120.0 if is_btc_sym else 5.00  # Hard Cap to protect micro accounts during surges
+        min_safe_sl = (25.0 if is_btc_sym else max(1.00, spread_usd + 0.60)) if is_rapid else (35.0 if is_btc_sym else max(1.80, spread_usd + 1.50))
+        max_safe_sl = 120.0 if is_btc_sym else (3.20 if is_rapid else 5.00)  # Hard Cap to protect micro accounts during surges
 
         sl_dist = round(
             max(min_safe_sl, min(max_safe_sl, sl_dist * adapt_sl_mult * vol_scale["sl_mult"])),
@@ -824,12 +1256,29 @@ def build_trade_setup(
             2,
         )
 
-        # 4. Smart MTF S/R + Rejection Wick + Chart Pattern TP / SL Placement
-        # Only hard-block when slamming straight into a MAJOR HTF wall (H1/H4/PDH/PDL/Asian High-Low, weight >= 4)
-        # within a tight $0.80 clearance — minor M5/local SR lines still cap TP/anchor SL without freezing order flow!
-        min_wall_clearance = 12.0 if is_btc_sym else max(0.80, spread_usd + 0.25)
+        # 4. Hierarchical MTF S/R (Minor/Intermediate/Major) + Rejection Wick + Chart Pattern TP / SL Placement
         mtf_wall_blocked = False
+        wall_gate_reasons: List[str] = []
         sr_notes: List[str] = [vol_scale["note_th"]]
+
+        # Sideway edge-chasing check across MTF S/R bounds
+        if is_sideway and not is_candle_reversal_entry and near_sup and near_res:
+            if side == "BUY" and near_res["distance_usd"] < near_sup["distance_usd"] * 0.75 and near_res["distance_usd"] < (22.0 if is_btc_sym else 2.20):
+                mtf_wall_blocked = True
+                sw_msg = (
+                    f"⛔ ตลาด Sideway MTF: ห้ามไล่ BUY ชิดแนวต้าน ({near_res['timeframe']} @ {near_res['mid']:.2f} "
+                    f"ห่างเพียง ${near_res['distance_usd']:.2f})"
+                )
+                sr_notes.append(sw_msg)
+                wall_gate_reasons.append(sw_msg)
+            elif side == "SELL" and near_sup["distance_usd"] < near_res["distance_usd"] * 0.75 and near_sup["distance_usd"] < (22.0 if is_btc_sym else 2.20):
+                mtf_wall_blocked = True
+                sw_msg = (
+                    f"⛔ ตลาด Sideway MTF: ห้ามไล่ SELL ชิดแนวรับ ({near_sup['timeframe']} @ {near_sup['mid']:.2f} "
+                    f"ห่างเพียง ${near_sup['distance_usd']:.2f})"
+                )
+                sr_notes.append(sw_msg)
+                wall_gate_reasons.append(sw_msg)
 
         if side == "BUY":
             stop = r2(entry - sl_dist)
@@ -846,16 +1295,25 @@ def build_trade_setup(
                 if (entry - sup_sl) >= min_safe_sl and (entry - sup_sl) <= max_safe_sl:
                     stop = sup_sl
                     sr_notes.append(f"🛡️ วาง SL ใต้แนวรับ {near_sup['timeframe']} ({near_sup['mid']:.2f} → SL {stop:.2f})")
-            # Check MTF Resistance Wall ahead & cap TP safely BEFORE hitting the wall
+            # Hierarchical S/R Wall Pre-Entry Check & Honest TP Capping
             if near_res:
-                is_major_res = int(near_res.get("weight") or 2) >= 4
-                if is_major_res and near_res["distance_usd"] < min_wall_clearance and live_candle_str < 83:
+                res_w = int(near_res.get("weight") or 2)
+                res_dist = float(near_res.get("distance_usd") or 999.0)
+                min_room_buy = 25.0 if is_btc_sym else max(2.20, min_target_gold)
+                if res_dist < min_room_buy:
                     mtf_wall_blocked = True
-                    sr_notes.append(f"⛔ ติดกำแพงแนวต้านใหญ่ {near_res['timeframe']} ({near_res['mid']:.2f} ห่าง ${near_res['distance_usd']:.2f}) — รอเบรกหรือย่อตัว")
-                elif near_res["distance_usd"] <= target_dist * 1.45:
+                    w_msg = (
+                        f"⛔ ติดกำแพงแนวต้าน {near_res['timeframe']} ({near_res.get('tier', 'HTF')} @ {near_res['mid']:.2f} "
+                        f"ห่างเพียง ${res_dist:.2f} < เป้าขั้นต่ำ ${min_room_buy:.2f}) — พื้นที่ทำกำไรไม่พอ ห้าม BUY อัดแนวต้าน"
+                    )
+                    sr_notes.append(w_msg)
+                    wall_gate_reasons.append(w_msg)
+                elif res_dist <= target_dist * 1.45:
                     capped_tp = r2(near_res["low"] - (5.0 if is_btc_sym else 0.25))
-                    if (capped_tp - entry) >= (20.0 if is_btc_sym else min_target_gold):
-                        target = capped_tp
+                    if is_rapid and (capped_tp - entry) < (target_dist * 0.70):
+                        pass
+                    else:
+                        target = max(r2(entry + (5.0 if is_btc_sym else 0.30)), capped_tp)
                         sr_notes.append(f"🎯 ตั้ง TP หน้าแนวต้าน {near_res['timeframe']} ({near_res['mid']:.2f} → TP {target:.2f})")
             # Refine TP with aligned Bullish Chart Pattern target if realistic
             if pat_bias == "BULLISH" and pat_target > entry:
@@ -869,7 +1327,8 @@ def build_trade_setup(
             tp1 = r2(entry + reward * 0.50)
         else:
             stop = r2(entry + min(max_safe_sl, sl_dist + spread_usd))
-            target = r2(entry - target_dist)
+            sell_base_tp_dist = round(max(target_dist, (stop - entry) * 0.92), 2)
+            target = r2(entry - sell_base_tp_dist)
             # Anchor SL behind fresh Rejection Wick tip (+ spread for SELL Ask) if reversal candle triggered
             if is_candle_reversal_entry and live_rej_price is not None and float(live_rej_price) > entry:
                 wick_sl = r2(float(live_rej_price) + spread_usd + (8.0 if is_btc_sym else 0.35))
@@ -882,16 +1341,25 @@ def build_trade_setup(
                 if (res_sl - entry) >= (min_safe_sl + spread_usd) and (res_sl - entry) <= max_safe_sl:
                     stop = res_sl
                     sr_notes.append(f"🛡️ วาง SL เหนือแนวต้าน {near_res['timeframe']} ({near_res['mid']:.2f} + Spread → SL {stop:.2f})")
-            # Check MTF Support Floor ahead & cap TP BEFORE hitting the floor (+ Spread Cushion so Ask fills cleanly!)
+            # Hierarchical S/R Floor Pre-Entry Check & Honest TP Capping (+ Spread Cushion)
             if near_sup:
-                is_major_sup = int(near_sup.get("weight") or 2) >= 4
-                if is_major_sup and near_sup["distance_usd"] < min_wall_clearance and live_candle_str < 83:
+                sup_w = int(near_sup.get("weight") or 2)
+                sup_dist = float(near_sup.get("distance_usd") or 999.0)
+                min_room_sell = 25.0 if is_btc_sym else max(2.20, min_target_gold)
+                if sup_dist < min_room_sell:
                     mtf_wall_blocked = True
-                    sr_notes.append(f"⛔ ติดแนวรับใหญ่ {near_sup['timeframe']} ({near_sup['mid']:.2f} ห่าง ${near_sup['distance_usd']:.2f}) — ห้าม SELL ชนแนวรับ")
-                elif near_sup["distance_usd"] <= target_dist * 1.45:
-                    capped_tp = r2(near_sup["high"] + spread_usd + (5.0 if is_btc_sym else 0.15))
-                    if (entry - capped_tp) >= (20.0 if is_btc_sym else min_target_gold):
-                        target = capped_tp
+                    w_msg = (
+                        f"⛔ ติดแนวรับ {near_sup['timeframe']} ({near_sup.get('tier', 'HTF')} @ {near_sup['mid']:.2f} "
+                        f"ห่างเพียง ${sup_dist:.2f} < เป้าขั้นต่ำ ${min_room_sell:.2f}) — พื้นที่ทำกำไรไม่พอ ห้าม SELL ชนแนวรับ"
+                    )
+                    sr_notes.append(w_msg)
+                    wall_gate_reasons.append(w_msg)
+                elif sup_dist <= sell_base_tp_dist * 1.45:
+                    capped_tp = r2(near_sup["high"] + (0.0 if is_btc_sym else spread_usd) + (5.0 if is_btc_sym else 0.15))
+                    if is_rapid and (entry - capped_tp) < (target_dist * 0.70):
+                        pass
+                    else:
+                        target = min(r2(entry - (5.0 if is_btc_sym else 0.30)), capped_tp)
                         sr_notes.append(f"🎯 ตั้ง TP เหนือแนวรับ {near_sup['timeframe']} + เผื่อ Spread ({near_sup['mid']:.2f} → TP {target:.2f})")
             # Refine TP with aligned Bearish Chart Pattern target if realistic (+ spread cushion for Ask fill)
             if pat_bias == "BEARISH" and 0.0 < pat_target < entry:
@@ -946,8 +1414,45 @@ def build_trade_setup(
             alloc_factor *= 0.50
 
         # Candlestick confirmation / opposition
-        candle_aligned = (live_candle_bias == want_bias)
+        # Gate 1 (Candle Confirmation Gate): Require real candlestick confirmation OR directional trend pressure / momentum!
+        if live_candle_cat == "NONE":
+            has_m1_trend = bool("BULL" in scalp_bias if want_bias == "BULLISH" else "BEAR" in scalp_bias)
+            min_press = 52.0 if has_m1_trend else 60.0
+            if want_bias == "BULLISH" and bull_press >= min_press and live_candle_bias != "BEARISH":
+                live_candle_bias = "BULLISH"
+                live_candle_cat = "CONTINUATION"
+                live_candle_note = f"แรงกดดันแท่งเทียนฝั่งซื้อตามเทรนด์ ({bull_press:.0f}% Bull Pressure)"
+                live_candle_str = max(live_candle_str, 72)
+            elif want_bias == "BEARISH" and bear_press >= min_press and live_candle_bias != "BULLISH":
+                live_candle_bias = "BEARISH"
+                live_candle_cat = "CONTINUATION"
+                live_candle_note = f"แรงกดดันแท่งเทียนฝั่งขายตามเทรนด์ ({bear_press:.0f}% Bear Pressure)"
+                live_candle_str = max(live_candle_str, 72)
+            elif is_rapid and has_m1_trend and (live_candle_bias not in ("BULLISH", "BEARISH") or live_candle_bias == want_bias):
+                live_candle_bias = want_bias
+                live_candle_cat = "CONTINUATION"
+                live_candle_note = f"โมเมนตัมตามเทรนด์ M1 ({scalp_bias})"
+                live_candle_str = max(live_candle_str, 70)
+
+        candle_aligned = bool(
+            live_candle_bias == want_bias
+            and live_candle_cat in ("WICK_REJECTION", "REVERSAL", "CONTINUATION")
+        )
         candle_opposing = (live_candle_bias in ("BULLISH", "BEARISH") and live_candle_bias != want_bias)
+        entry_gate_reasons: List[str] = list(wall_gate_reasons)
+
+        # Gate 0 (MTF Higher-Timeframe Candlestick & Wick Rejection Gate): M5/M15/M30/H1
+        exempt_htf = (side == "BUY" and is_discount_sweep and is_candle_reversal_entry) or \
+                     (side == "SELL" and is_premium_sweep and is_candle_reversal_entry)
+        htf_wick_blocked, htf_wick_reason = _evaluate_htf_wick_gate(side, mtf_res, is_sweep_reversal=exempt_htf)
+        if htf_wick_blocked and htf_wick_reason:
+            score -= 22
+            alloc_factor *= 0.55
+            entry_gate_reasons.append(htf_wick_reason)
+            confluence_factors.append(htf_wick_reason)
+        elif exempt_htf and (mtf_res or {}).get("mtf_wick_rejection", {}).get(f"block_{side.lower()}_by_htf_wick"):
+            confluence_factors.append("🌊 ปลดล็อกไส้เทียน MTF: ราคาเข้าสู่โซนกลับตัว Liquidity Sweep / Dealing Zone คุ้มค่าความเสี่ยง")
+
         if candle_aligned:
             c_bonus = 14 if (is_candle_reversal_entry and live_candle_str >= 80) else 10
             score += c_bonus
@@ -958,6 +1463,96 @@ def build_trade_setup(
             alloc_factor *= 0.68
             confluence_factors.append(f"⚠️ แท่งเทียนล่าสุดสวนทาง: {live_candle_note}")
 
+        candle_gate_blocked = not candle_aligned
+        if candle_gate_blocked:
+            reason_c = "⛔ รอแท่งเทียนยืนยัน (Candle Gate): ยังไม่พบรูปแบบแท่งเทียนหรือแรงกดดันสอดคล้องทิศ — งดเข้าไม้เพื่อเลี่ยงสัญญาณหลอก"
+            entry_gate_reasons.append(reason_c)
+            confluence_factors.append(reason_c)
+
+        # Gate 2 (Counter-Trend Veto & Safe Counter-Trend Scalp):
+        # Allow counter-trend if Elite Reversal OR Safe Counter Scalp (HTF S/R context + Reversal strength >= 74)
+        is_counter_mtf = bool(mtf_bias in ("BULLISH", "BEARISH") and want_bias != mtf_bias)
+        safe_counter_scalp_ok = bool(
+            is_counter_mtf
+            and is_candle_reversal_entry
+            and live_candle_str >= 74
+            and (rev_ctx_hits >= 1 or (side == "BUY" and is_discount_sweep) or (side == "SELL" and is_premium_sweep))
+            and not candle_opposing
+            and not htf_wick_blocked
+        )
+        counter_trend_blocked = bool(is_counter_mtf and not (elite_counter_ok or safe_counter_scalp_ok))
+        if counter_trend_blocked:
+            reason_ct = (
+                f"⛔ กันเข้าสวนเทรนด์ใหญ่ (Counter-Trend Veto): ทิศ {side} สวนเทรนด์ MTF ({mtf_bias}) "
+                f"และไม่ครบเงื่อนไข Safe Reversal Scalp (ต้องมีแนวรับ-ต้าน MTF/Zone ชัดเจน + แท่งกลับตัว Strength≥74)"
+            )
+            entry_gate_reasons.append(reason_ct)
+            confluence_factors.append(reason_ct)
+        elif safe_counter_scalp_ok:
+            confluence_factors.append(
+                f"⚡ Rapid สวนเทรนด์เก็บรอบสั้น (Safe Counter-Trend Scalp): "
+                f"พบสัญญาณกลับตัว ({live_candle_note}) ตรงโซนได้เปรียบ — ใช้ Ratchet BE+ กักกำไรสายฟ้า"
+            )
+
+        # Gate 3A (Anti-Chase / EMA9 Pullback Filter): Block chasing price stretched > 1.15x ATR from EMA9 (Tuning 3)
+        ema9_ref = float(scalp_info.get("ema9") or trend_info.get("ema20") or 0.0)
+        max_chase_dist = max(22.0, 1.20 * atr_val) if is_btc_sym else max(1.80, 1.15 * atr_val)
+        anti_chase_blocked = False
+        if ema9_ref > 0.0:
+            chase_dist = (entry - ema9_ref) if side == "BUY" else (ema9_ref - entry)
+            if chase_dist > max_chase_dist:
+                anti_chase_blocked = True
+                reason_ac = (
+                    f"⛔ กันไล่ราคา (Anti-Chase): ราคาฉีกห่าง EMA9 แล้ว ${chase_dist:.2f} "
+                    f"(เกินเกณฑ์ ${max_chase_dist:.2f}) — รอย่อเข้าใกล้เส้นเพื่อลดระยะ SL"
+                )
+                entry_gate_reasons.append(reason_ac)
+                confluence_factors.append(reason_ac)
+
+        # Gate 3B (SMC Dealing Zone Gate):
+        # In DISCOUNT: NEVER SELL unless a clear Bearish Breakdown or Strong Bear Trend is verified!
+        # In PREMIUM: NEVER BUY unless a clear Bullish Breakout or Strong Bull Trend is verified!
+        is_bad_dealing_zone = False
+        if side == "SELL" and dealing_zone == "DISCOUNT":
+            if is_bear_breakout or is_strong_bear_trend:
+                bo_note = bear_bo_reason or "เทรนด์ใหญ่ขาลงต่อเนื่องระดับ MTF (Strong Bearish Trend)"
+                confluence_factors.append(f"🚀 ทะลุกรอบ/ตามเทรนด์ขาลง: {bo_note}")
+                score += 8
+                alloc_factor *= 1.10
+            else:
+                is_bad_dealing_zone = True
+                reason_dz = (
+                    f"⛔ โซนราคาเสียเปรียบ (SMC Dealing Zone Gate): ห้าม SELL ในโซน DISCOUNT "
+                    f"(เสี่ยงขายก้นเหว) เว้นแต่มีสัญญาณ Breakout ชัดเจน — รอย่อตัวสู่ Equilibrium หรือรอเบรกเอาท์ยืนยัน"
+                )
+                entry_gate_reasons.append(reason_dz)
+                confluence_factors.append(reason_dz)
+        elif side == "BUY" and dealing_zone == "PREMIUM":
+            if is_bull_breakout or is_strong_bull_trend:
+                bo_note = bull_bo_reason or "เทรนด์ใหญ่ขาขึ้นต่อเนื่องระดับ MTF (Strong Bullish Trend)"
+                confluence_factors.append(f"🚀 ทะลุกรอบ/ตามเทรนด์ขาขึ้น: {bo_note}")
+                score += 8
+                alloc_factor *= 1.10
+            else:
+                is_bad_dealing_zone = True
+                reason_dz = (
+                    f"⛔ โซนราคาเสียเปรียบ (SMC Dealing Zone Gate): ห้าม BUY ในโซน PREMIUM "
+                    f"(เสี่ยงซื้อยอดดอย) เว้นแต่มีสัญญาณ Breakout ชัดเจน — รอย่อตัวสู่ Equilibrium หรือรอเบรกเอาท์ยืนยัน"
+                )
+                entry_gate_reasons.append(reason_dz)
+                confluence_factors.append(reason_dz)
+
+        # Gate 3C (Minimum RR Floor): Allow 0.75 for high-confidence / reversal scalps, 0.85 otherwise
+        min_rapid_rr = 0.75 if (score >= 68 or is_candle_reversal_entry) else 0.85
+        rr_floor_blocked = rr < min_rapid_rr
+        if rr_floor_blocked:
+            reason_rr = (
+                f"⛔ RR ไม่คุ้มเสี่ยง ({rr:.2f} < {min_rapid_rr:.2f}): "
+                f"SL ${risk:.2f} กว้างกว่า TP ${reward:.2f} — รอจุดเข้าใกล้แนวรับ-ต้านมากขึ้น"
+            )
+            entry_gate_reasons.append(reason_rr)
+            confluence_factors.append(reason_rr)
+
         if (side == "BUY" and dealing_zone == "DISCOUNT") or (side == "SELL" and dealing_zone == "PREMIUM"):
             score += 5
             alloc_factor *= 1.05
@@ -967,17 +1562,36 @@ def build_trade_setup(
             score += 5
             alloc_factor *= 1.06
 
-        # Chart Pattern confirmation / opposition
+        # Chart Pattern confirmation / Hard Veto (primary TF + M5/M15/M30)
         pattern_aligned = bool(active_pat and pat_bias == want_bias)
-        pattern_opposing = bool(active_pat and pat_bias in ("BULLISH", "BEARISH") and pat_bias != want_bias and pat_score >= 72)
-        if pattern_aligned:
+        opposing_pat = _find_opposing_chart_pattern(want_bias, active_pat, mtf_res, min_score=72, current_price=entry)
+        pattern_opposing = opposing_pat is not None
+        pattern_gate_blocked = False
+        if opposing_pat:
+            pat_bias = opposing_pat["bias"]
+            pat_name_th = opposing_pat["name_th"]
+            pat_score = opposing_pat["score"]
+            pat_target = opposing_pat["target"]
+            pat_base = opposing_pat["base_level"]
+            is_pat_bo = opposing_pat.get("is_breakout", False)
+            if is_pat_bo:
+                pattern_gate_blocked = True
+                score -= 16
+                alloc_factor *= 0.65
+                reason_pat = (
+                    f"⛔ บล็อกคำสั่ง (Pattern Veto): ขัดแย้งกับรูปแบบกราฟ {pat_name_th} "
+                    f"({opposing_pat['timeframe']} {pat_bias}, Score {pat_score} ≥ 72) — ห้ามออกไม้สวนแพทเทิร์นที่เบรกเอาท์แล้ว"
+                )
+                entry_gate_reasons.append(reason_pat)
+                confluence_factors.append(reason_pat)
+            else:
+                score -= 8
+                alloc_factor *= 0.85
+                confluence_factors.append(f"⚠️ รูปแบบกราฟตรงข้ามกำลังฟอร์มตัว ({pat_name_th} Score {pat_score}) — โปรดระวัง")
+        elif pattern_aligned:
             score += 10
             alloc_factor *= 1.10
             confluence_factors.append(f"📐 Chart Pattern ยืนยัน: {pat_name_th} (Score {pat_score})")
-        elif pattern_opposing:
-            score -= 14
-            alloc_factor *= 0.70
-            confluence_factors.append(f"⚠️ ขัดกับ Chart Pattern: {pat_name_th} ({pat_bias})")
 
         if scalp_info.get("micro_fvg"):
             score += 6
@@ -992,29 +1606,129 @@ def build_trade_setup(
 
         score = max(25, min(96, score))
         min_req_score = 60 + adapt_conf_boost
-        should_wait = (
+        entry_gate_blocked = bool(
             mtf_wall_blocked
+            or candle_gate_blocked
+            or htf_wick_blocked
+            or pattern_gate_blocked
+            or counter_trend_blocked
+            or anti_chase_blocked
+            or is_bad_dealing_zone
+            or rr_floor_blocked
+        )
+
+        # Precision M1 Sniper Trigger Integration (when M5 is the anchor setup)
+        m1_sniper_blocked = False
+        if not entry_gate_blocked and mtf_res:
+            m1_data = (mtf_res.get("timeframes") or {}).get("M1") or {}
+            if m1_data:
+                m1_u_w = float(m1_data.get("upper_wick_usd") or 0.0)
+                m1_l_w = float(m1_data.get("lower_wick_usd") or 0.0)
+                m1_bias = str(m1_data.get("bias") or "NEUTRAL").upper()
+                m1_cb = m1_data.get("live_candle_signal") or {}
+                m1_c_bias = str(m1_cb.get("signal_bias") or "").upper()
+
+                # If M5 wants SELL, but M1 is actively surging upward without any upper rejection wick:
+                if side == "SELL" and m1_bias == "BULLISH" and m1_c_bias != "BEARISH" and m1_u_w < 0.20 and m1_l_w >= 0.35:
+                    m1_sniper_blocked = True
+                    confluence_factors.append("⏳ Sniper M1: รอย่อจบคลื่นเขียวสั้นใน M1 เพื่อเข้าจุดกลับตัวที่ราคาสูงสุด")
+                # If M5 wants BUY, but M1 is actively plunging downward without any lower absorption wick:
+                elif side == "BUY" and m1_bias == "BEARISH" and m1_c_bias != "BULLISH" and m1_l_w < 0.20 and m1_u_w >= 0.35:
+                    m1_sniper_blocked = True
+                    confluence_factors.append("⏳ Sniper M1: รอ M1 ชะลอแรงเทขายและเริ่มทิ้งไส้รับที่โซนล่าง")
+                else:
+                    if side == "SELL" and (m1_u_w >= 0.25 or m1_bias == "BEARISH"):
+                        confluence_factors.append("🎯 Sniper M1 ยืนยัน: พบแรงกดทับ/ไส้บนปฏิเสธราคาใน M1 ช่วยตบจังหวะเข้า")
+                    elif side == "BUY" and (m1_l_w >= 0.25 or m1_bias == "BULLISH"):
+                        confluence_factors.append("🎯 Sniper M1 ยืนยัน: พบแรงรับ/ไส้ล่างดักเด้งใน M1 ช่วยดันจังหวะเข้า")
+
+        # Gate 4 (Candle Timing Gate - ปลายแท่งเทียน vs กลางแท่ง):
+        candle_tail_ok, candle_timing_reason, candle_timing_meta = _evaluate_candle_timing_gate(
+            timeframe=tf_u,
+            bars=bars,
+            current_time=int(time.time()),
+        )
+        candle_timing_blocked = False
+        if not candle_tail_ok:
+            candle_timing_blocked = True
+            entry_gate_blocked = True
+            entry_gate_reasons.append(candle_timing_reason)
+            confluence_factors.append(candle_timing_reason)
+
+        should_wait = (
+            entry_gate_blocked
+            or m1_sniper_blocked
             or score < min_req_score
             or (adapt_req_candle and not candle_aligned)
         )
-        setup_status = "WAIT_RETRACEMENT" if should_wait else "ACTIVE_IN_ZONE"
+        setup_status = (
+            "WAIT_CANDLE_CLOSE"
+            if candle_timing_blocked
+            else ("WAIT_RETRACEMENT" if should_wait else "ACTIVE_IN_ZONE")
+        )
 
         return {
             "symbol": sym_u,
             "trading_style": "rapid_fire_test",
             "style_label_th": (
-                "🕯️ โหมด Rapid Scalp กลับตัวด้วยแท่งเทียน (Wick/Reversal Sniper)"
-                if is_candle_reversal_entry
-                else "⚡ โหมด Rapid Scalp (MTF S/R + แท่งเทียน + Chart Pattern)"
+                "🚀 โหมด Breakout Expansion ระเบิดกรอบตามเทรนด์"
+                if ((side == "BUY" and is_bull_breakout and dealing_zone == "PREMIUM") or (side == "SELL" and is_bear_breakout and dealing_zone == "DISCOUNT"))
+                else (
+                    "⚡ Rapid สวนเทรนด์เก็บรอบสั้น (Safe Counter-Trend Scalp)"
+                    if (is_counter_mtf and safe_counter_scalp_ok)
+                    else (
+                        "🕯️ โหมด Rapid Scalp กลับตัวด้วยแท่งเทียน (Wick/Reversal Sniper)"
+                        if is_candle_reversal_entry
+                        else "⚡ โหมด Rapid Scalp (MTF S/R + แท่งเทียน + Chart Pattern)"
+                    )
+                )
             ),
-            "setup_archetype": "RAPID_CANDLE_REVERSAL" if is_candle_reversal_entry else "RAPID_SCALP_HARVESTER",
+            "setup_archetype": (
+                "BREAKOUT_EXPANSION_BUY" if (side == "BUY" and is_bull_breakout and dealing_zone == "PREMIUM")
+                else (
+                    "BREAKOUT_EXPANSION_SELL" if (side == "SELL" and is_bear_breakout and dealing_zone == "DISCOUNT")
+                    else (
+                        "PING_PONG_SUPPORT_BUY" if (regime_tag == "PING_PONG" and side == "BUY")
+                        else (
+                            "PING_PONG_RESISTANCE_SELL" if (regime_tag == "PING_PONG" and side == "SELL")
+                            else (
+                                "RAPID_COUNTER_SCALP_BOUNCE" if (is_counter_mtf and safe_counter_scalp_ok)
+                                else ("RAPID_CANDLE_REVERSAL" if is_candle_reversal_entry else "RAPID_SCALP_HARVESTER")
+                            )
+                        )
+                    )
+                )
+            ),
             "archetype_label_th": (
-                f"🕯️ Rapid กลับตัวแท่งเทียน ({live_candle_pat_code or 'REVERSAL'})"
-                if is_candle_reversal_entry
-                else "⚡ Rapid Scalp MTF+Candle+Pattern"
+                "🚀 ระเบิดกรอบขาขึ้น (Bullish Breakout from Premium)" if (side == "BUY" and is_bull_breakout and dealing_zone == "PREMIUM")
+                else (
+                    "🚀 ระเบิดกรอบขาลง (Bearish Breakdown from Discount)" if (side == "SELL" and is_bear_breakout and dealing_zone == "DISCOUNT")
+                    else (
+                        "🏓 ปิงปองแนวรับล่าง (Sideway Ping-Pong BUY from Discount)" if (regime_tag == "PING_PONG" and side == "BUY")
+                        else (
+                            "🏓 ปิงปองแนวต้านบน (Sideway Ping-Pong SELL from Premium)" if (regime_tag == "PING_PONG" and side == "SELL")
+                            else (
+                                f"⚡ Rapid สวนเทรนด์เก็บรอบสั้น ({live_candle_pat_code or 'REVERSAL'})"
+                                if (is_counter_mtf and safe_counter_scalp_ok)
+                                else (
+                                    f"🕯️ Rapid กลับตัวแท่งเทียน ({live_candle_pat_code or 'REVERSAL'})"
+                                    if is_candle_reversal_entry
+                                    else "⚡ Rapid Scalp MTF+Candle+Pattern"
+                                )
+                            )
+                        )
+                    )
+                )
             ),
-            "entry_style": entry_style,
-            "is_counter_trend": is_counter_trend_rev,
+            "entry_style": "COUNTER_TREND_SCALP" if (is_counter_mtf and safe_counter_scalp_ok) else entry_style,
+            "is_counter_trend": is_counter_mtf,
+            "safe_counter_scalp": safe_counter_scalp_ok,
+            "entry_gate_blocked": entry_gate_blocked,
+            "entry_gate_reasons": entry_gate_reasons,
+            "htf_wick_blocked": htf_wick_blocked,
+            "pattern_gate_blocked": pattern_gate_blocked,
+            "mtf_wall_blocked": mtf_wall_blocked,
+            "mtf_regime": mtf_reg_info,
             "available_setups": [],
             "side": side,
             "execution_type": "MARKET",
@@ -1067,6 +1781,9 @@ def build_trade_setup(
             },
             "scenario_b_sweep_reentry": r2(stop - 0.50 if side == "BUY" else stop + 0.50),
             "scenario_c_invalidation": r2(stop - 0.30 if side == "BUY" else stop + 0.30),
+            "candle_timing": candle_timing_meta,
+            "candle_timing_blocked": candle_timing_blocked,
+            "candle_timing_reason": candle_timing_reason,
         }
     trend = structure_res["trend"]
     sr_zones = list(structure_res.get("sr_zones", []))
@@ -1100,8 +1817,9 @@ def build_trade_setup(
     asian_mid = inst.get("asian_mid", round((ash + asl) / 2.0, 2) if (ash is not None and asl is not None) else None)
 
     session_sweep_setup: Optional[Dict[str, Any]] = None
+    max_sweep_chase_dist = max(4.50, atr_val * 1.50) if not is_btc_sym else max(45.0, atr_val * 1.50)
     if ash is not None and asl is not None and (ash - asl) >= max(1.5, atr_val * 0.8):
-        if asian_status == "ASIAN_HIGH_SWEPT_BEARISH" and current_price <= (ash + atr_val * 0.35) and current_price >= (asl - atr_val * 0.2):
+        if asian_status == "ASIAN_HIGH_SWEPT_BEARISH" and current_price <= (ash + atr_val * 0.35) and (ash - current_price) <= max_sweep_chase_dist:
             sw_hi = float(post_h or ash)
             sw_sl = r2(sw_hi + max(0.60, atr_val * 0.20, spread_usd * 2.0))
             is_close_to_ash = abs(current_price - ash) <= atr_val * 0.45
@@ -1132,7 +1850,7 @@ def build_trade_setup(
                 "confluence_factors": sw_factors,
                 "execution_type": sw_exec,
             }
-        elif asian_status == "ASIAN_LOW_SWEPT_BULLISH" and current_price >= (asl - atr_val * 0.35) and current_price <= (ash + atr_val * 0.2):
+        elif asian_status == "ASIAN_LOW_SWEPT_BULLISH" and current_price >= (asl - atr_val * 0.35) and (current_price - asl) <= max_sweep_chase_dist:
             sw_lo = float(post_l or asl)
             sw_sl = r2(sw_lo - max(0.60, atr_val * 0.20, spread_usd * 2.0))
             is_close_to_asl = abs(current_price - asl) <= atr_val * 0.45
@@ -1288,8 +2006,40 @@ def build_trade_setup(
             loc_hits += 1
             rev_reasons.append(f"💧 เกิด Liquidity Sweep @ {sweeps[-1]['level']:.2f}")
 
-        # Trigger SMC Candlestick Reversal if backed by >=1 key zone/context OR elite pattern (strength >= 84)
-        if loc_hits >= 1 or cr_str >= 84:
+        # Gate 2 for SMC Swing Candlestick Reversal:
+        # If counter-trend against HTF MTF bias, allow if:
+        # 1) Elite Reversal (S/R zone + RSI Divergence + strength >= 85), OR
+        # 2) Liquidity Sweep / Ping-Pong Reversal in Discount/Premium (Turtle Soup: loc_hits >= 1 or cr_str >= 74)!
+        smc_is_counter_htf = bool(htf_bias in ("BULLISH", "BEARISH") and cr_bias != htf_bias)
+        smc_elite_counter = bool(near_sr_hit and smc_rsi_div.get("divergence_bias") == cr_bias and cr_str >= 85)
+        smc_safe_sweep_reversal = bool(
+            smc_is_counter_htf
+            and (
+                (cr_side == "BUY" and smc_dr_zone == "DISCOUNT" and (loc_hits >= 1 or cr_str >= 74))
+                or (cr_side == "SELL" and smc_dr_zone == "PREMIUM" and (loc_hits >= 1 or cr_str >= 74))
+                or (sweeps and sweeps[-1].get("implication", "").startswith(cr_bias) and cr_str >= 72)
+            )
+        )
+        if smc_safe_sweep_reversal:
+            rev_reasons.append("🌊 SMC Liquidity Sweep Reversal (Turtle Soup / Ping-Pong): เข้าซื้อ-ขายในโซนได้เปรียบหลังกวาดสภาพคล่อง")
+
+        # Anti-Chase & Dealing Zone Safeguard for SMC Candlestick Reversal:
+        # In DISCOUNT: Never SELL unless clear Bearish Breakdown confirmed!
+        # In PREMIUM: Never BUY unless clear Bullish Breakout confirmed!
+        smc_zone_bad = (
+            (cr_side == "SELL" and smc_dr_zone == "DISCOUNT" and not is_bear_breakout)
+            or (cr_side == "BUY" and smc_dr_zone == "PREMIUM" and not is_bull_breakout)
+        )
+
+        # 2. Reversal Proximity: Do NOT chase market entry if price has already moved far away from the rejection price!
+        dist_from_rej = (
+            (float(cr_rej) - current_price) if (cr_side == "SELL" and cr_rej is not None)
+            else ((current_price - float(cr_rej)) if (cr_side == "BUY" and cr_rej is not None) else 0.0)
+        )
+        max_rev_dist = max(3.50, 1.50 * atr_val) if not is_btc_sym else max(45.0, 1.50 * atr_val)
+        is_reversal_stretched = dist_from_rej > max_rev_dist
+
+        if ((not smc_is_counter_htf and (loc_hits >= 1 or cr_str >= 84)) or smc_elite_counter or smc_safe_sweep_reversal) and not smc_zone_bad and not is_reversal_stretched:
             cr_entry = r2(current_price)
             cr_buf = max(0.45, atr_val * 0.25, spread_usd * 1.5)
             if cr_side == "BUY":
@@ -1498,7 +2248,12 @@ def build_trade_setup(
         should_market_enter = is_in_zone or has_recent_sweep or has_scalp_trigger or is_micro or is_robot or is_near_zone_candle
     else:
         # SMC Swing: enter Market when inside Order Block zone OR confirmed by a live candlestick reversal/rejection near the zone
-        should_market_enter = is_in_zone or is_near_zone_candle
+        # HARD BLOCK: NEVER MARKET SELL in DISCOUNT unless Bearish Breakdown, NEVER MARKET BUY in PREMIUM unless Bullish Breakout!
+        smc_market_zone_bad = (
+            (side == "SELL" and smc_dr_zone == "DISCOUNT" and not is_bear_breakout)
+            or (side == "BUY" and smc_dr_zone == "PREMIUM" and not is_bull_breakout)
+        )
+        should_market_enter = (is_in_zone or is_near_zone_candle) and not smc_market_zone_bad
     if should_market_enter:
         execution_type = "MARKET"
         order_type = f"{side} NOW (Market)"
@@ -1644,7 +2399,7 @@ def build_trade_setup(
     adapt_tp_mult = max(0.75, min(1.35, float((adaptive_tuning or {}).get("tp_mult", 1.0) or 1.0)))
     confluence_factors.append(smc_vol_scale["note_th"])
 
-    max_smc_sl = 250.0 if is_btc_sym else (4.00 if is_micro else (5.50 if is_scalp else 8.00))
+    max_smc_sl = 250.0 if is_btc_sym else (3.50 if is_micro else (4.00 if is_scalp else 5.00))
     min_smc_sl = 40.0 if is_btc_sym else max(1.80, spread_usd * 2.5)
 
     # Stop Loss placement: beyond distal edge of zone + Volume-Scaled ATR buffer + Broker Spread
@@ -1924,6 +2679,83 @@ def build_trade_setup(
             else "🎯 โหมดเทรดรอบปกติ (Intraday SMC)"
         )
 
+    smc_gate_reasons: List[str] = []
+    is_rev_archetype = str(setup_archetype) in (
+        "CANDLE_REVERSAL_SMC",
+        "SESSION_SWEEP_REVERSAL",
+        "RAPID_CANDLE_REVERSAL",
+        "RAPID_COUNTER_SCALP_BOUNCE",
+    )
+    is_zone_favored = (side == "BUY" and smc_dr_zone == "DISCOUNT") or (side == "SELL" and smc_dr_zone == "PREMIUM")
+    exempt_htf_wick = is_rev_archetype or is_zone_favored
+
+    smc_htf_wick_blocked, smc_htf_wick_reason = _evaluate_htf_wick_gate(
+        side, mtf_res, is_sweep_reversal=exempt_htf_wick
+    )
+    smc_opposing_pat = _find_opposing_chart_pattern(
+        bias, active_pat, mtf_res, min_score=72, current_price=entry
+    )
+    smc_pattern_gate_blocked = False
+    if smc_opposing_pat:
+        smc_pattern_gate_blocked = True
+        p_msg = (
+            f"⛔ บล็อกคำสั่ง (Pattern Veto): ขัดแย้งกับรูปแบบกราฟ {smc_opposing_pat['name_th']} "
+            f"({smc_opposing_pat['timeframe']} {smc_opposing_pat['bias']}, Score {smc_opposing_pat['score']} ≥ 72)"
+        )
+        smc_gate_reasons.append(p_msg)
+        confluence_factors.append(p_msg)
+    if smc_htf_wick_blocked and (execution_type == "MARKET" or status == "ACTIVE_IN_ZONE"):
+        smc_gate_reasons.append(smc_htf_wick_reason)
+        confluence_factors.append(smc_htf_wick_reason)
+    elif exempt_htf_wick and (mtf_res or {}).get("mtf_wick_rejection", {}).get(f"block_{side.lower()}_by_htf_wick"):
+        confluence_factors.append("🌊 ปลดล็อกไส้เทียน MTF: ราคาเข้าสู่โซนกลับตัว Liquidity Sweep / Dealing Zone คุ้มค่าความเสี่ยง")
+
+    smc_candle_tail_ok, smc_candle_timing_reason, smc_candle_timing_meta = _evaluate_candle_timing_gate(
+        timeframe=tf_u,
+        bars=bars,
+        current_time=int(time.time()),
+    )
+    smc_candle_timing_blocked = False
+    if (execution_type == "MARKET" or status == "ACTIVE_IN_ZONE") and not smc_candle_tail_ok:
+        smc_candle_timing_blocked = True
+        smc_gate_reasons.append(smc_candle_timing_reason)
+        confluence_factors.append(smc_candle_timing_reason)
+
+    smc_entry_gate_blocked = len(smc_gate_reasons) > 0
+    if smc_entry_gate_blocked and status == "ACTIVE_IN_ZONE":
+        status = "WAIT_CANDLE_CLOSE" if smc_candle_timing_blocked else "WAIT_RETRACEMENT"
+
+    smc_pat_aligned = bool(active_pat and str(active_pat.get("bias") or "").upper() == bias)
+    smc_pat_sig = {
+        "name_th": (
+            smc_opposing_pat["name_th"]
+            if smc_opposing_pat
+            else str((active_pat or {}).get("name_th") or (active_pat or {}).get("name") or "")
+        ),
+        "bias": (
+            smc_opposing_pat["bias"]
+            if smc_opposing_pat
+            else str((active_pat or {}).get("bias") or "NEUTRAL").upper()
+        ),
+        "aligned": smc_pat_aligned and not smc_pattern_gate_blocked,
+        "opposing": smc_pattern_gate_blocked,
+        "target": float(
+            smc_opposing_pat["target"]
+            if smc_opposing_pat
+            else ((active_pat or {}).get("target") or 0.0)
+        ),
+        "base_level": float(
+            smc_opposing_pat["base_level"]
+            if smc_opposing_pat
+            else ((active_pat or {}).get("base_level") or 0.0)
+        ),
+        "score": int(
+            smc_opposing_pat["score"]
+            if smc_opposing_pat
+            else ((active_pat or {}).get("confluence_score") or 0)
+        ),
+    }
+
     return {
         "symbol": sym_u,
         "trading_style": "robot_scalper" if is_robot else ("micro_scalp" if is_micro else ("scalping" if is_scalp else "intraday")),
@@ -1932,6 +2764,13 @@ def build_trade_setup(
         "archetype_label_th": archetype_label_th,
         "entry_style": smc_entry_style,
         "is_counter_trend": smc_is_counter_trend,
+        "entry_gate_blocked": smc_entry_gate_blocked,
+        "entry_gate_reasons": smc_gate_reasons,
+        "htf_wick_blocked": smc_htf_wick_blocked,
+        "pattern_gate_blocked": smc_pattern_gate_blocked,
+        "candle_timing": smc_candle_timing_meta,
+        "candle_timing_blocked": smc_candle_timing_blocked,
+        "candle_timing_reason": smc_candle_timing_reason,
         "available_setups": available_setups,
         "side": side,
         "execution_type": execution_type,
@@ -1963,6 +2802,7 @@ def build_trade_setup(
             "note_th": str(smc_cb_live.get("label_th") or ""),
             "dealing_zone": smc_dr_zone,
         },
+        "pattern_signal": smc_pat_sig,
         "zone_low": r2(zone_low),
         "zone_high": r2(zone_high),
         "confluence_score": confluence_score,
@@ -2006,6 +2846,7 @@ def analyze_smc(
         symbol=symbol,
         bars=bars,
         adaptive_tuning=adaptive_tuning,
+        timeframe=timeframe,
     )
 
     return {

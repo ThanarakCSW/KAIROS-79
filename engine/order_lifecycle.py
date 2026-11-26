@@ -19,6 +19,7 @@ import datetime
 import json
 import math
 import os
+import threading
 import time
 from typing import Any, Dict, List, Optional
 
@@ -48,9 +49,155 @@ class OrderLifecycleManager:
         self.active_orders: List[Dict[str, Any]] = []
         self.active_order: Optional[Dict[str, Any]] = None
         self.order_history: List[Dict[str, Any]] = []
-        self.last_event: Optional[Dict[str, Any]] = None
+        self._last_event: Optional[Dict[str, Any]] = None
         self.last_order_add_ts: int = 0
+        self.pending_ea_actions: List[Dict[str, Any]] = []
+        self._io_lock = threading.Lock()
+        self.notifier: Optional[Any] = None
         self.load_from_disk()
+
+    @property
+    def last_event(self) -> Optional[Dict[str, Any]]:
+        return self._last_event
+
+    @last_event.setter
+    def last_event(self, ev: Optional[Dict[str, Any]]) -> None:
+        self._last_event = ev
+        if ev:
+            self._dispatch_lifecycle_event(ev)
+
+    @staticmethod
+    def _has_valid_broker_ticket(order: Optional[Dict[str, Any]]) -> bool:
+        if not order:
+            return False
+        tk = str(order.get("broker_ticket") or "").strip()
+        return bool(tk and tk.isdigit() and int(tk) > 0)
+
+    def _dispatch_lifecycle_event(self, event: Dict[str, Any]) -> None:
+        """Route lifecycle events safely to external notifier (e.g. Telegram) without blocking."""
+        if not getattr(self, "notifier", None) or not event:
+            return
+        try:
+            ev_type = str(event.get("type") or "")
+            if ev_type in ("ORDER_PURGED_GHOST", "ORDER_CANCELLED", "NEW_ORDER_REGISTERED"):
+                return
+
+            ord_item = event.get("order")
+            if not ord_item and event.get("order_id"):
+                ord_item = next((o for o in self.active_orders if o.get("order_id") == event["order_id"]), None)
+                if not ord_item:
+                    ord_item = next((h for h in reversed(self.order_history) if h.get("order_id") == event["order_id"]), None)
+            if not ord_item:
+                ord_item = self.active_order or {}
+
+            if ev_type in ("ORDER_FILLED", "MT5_ORDER_ADOPTED"):
+                if self._has_valid_broker_ticket(ord_item):
+                    self.notifier.notify_order_opened(ord_item)
+            elif ev_type in ("BREAKEVEN_LOCKED", "TRAILING_STOP_UPDATED"):
+                if self._has_valid_broker_ticket(ord_item):
+                    new_sl = float(event.get("new_sl") or event.get("be_sl") or ord_item.get("desired_stop_mt5") or 0.0)
+                    label = str(event.get("message") or ord_item.get("management_note_th") or "")
+                    self.notifier.notify_sl_locked(ord_item, new_sl, label)
+            elif (
+                ev_type.startswith("TRADE_CLOSED")
+                or ev_type.startswith("ORDER_CLOSED")
+                or ev_type == "MT5_ORDER_CLOSED"
+                or "CLOSED" in str(ord_item.get("status") or "")
+            ):
+                raw_reason = str(
+                    event.get("close_reason")
+                    or event.get("reason")
+                    or ord_item.get("close_reason")
+                    or ord_item.get("status")
+                    or ""
+                ).upper()
+                skip_tags = ("GHOST", "UNMATCHED", "PURGE", "CANCEL", "REJECTED", "FAILED", "SKIPPED", "TEST_CLEANUP")
+                if self._has_valid_broker_ticket(ord_item) and not any(tag in raw_reason for tag in skip_tags):
+                    self.notifier.notify_order_closed(ord_item)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _normalize_bar_ts(raw_ts: Any, wall_ts: int) -> int:
+        """Normalize MT5 UTC+2 (+7200s) bar/pattern timestamps back to UTC epoch."""
+        try:
+            t = int(raw_ts or 0)
+        except (TypeError, ValueError):
+            return 0
+        if t <= 0:
+            return 0
+        if t > wall_ts + 60:
+            t -= 7200
+        return t
+
+    @staticmethod
+    def _recompute_order_anchors(order: Dict[str, Any], spread_usd: float = 0.56) -> None:
+        """Keep breakeven_sl_mt5, initial_sl_dist, and initial_tp_dist strictly aligned
+        with the REAL filled_price and clear live broker spread + slippage."""
+        side = str(order.get("side") or "").upper()
+        sym = str(order.get("symbol") or "XAUUSD").upper()
+        is_forex = ("EUR" in sym or "GBP" in sym or ("USD" in sym and "XAU" not in sym and "BTC" not in sym))
+        is_btc = "BTC" in sym
+        pip_digits = int(order.get("pip_digits") or (5 if is_forex else 2))
+        entry = float(order.get("filled_price") or order.get("entry_mt5") or 0.0)
+        if entry <= 0.0 or side not in ("BUY", "SELL"):
+            return
+
+        is_smc = str(order.get("strategy_mode") or "").upper() == "SMC_SWING"
+        # Dynamic spread-safe BE+ lock: clears XM spread + fast M1 stop slippage so BE NEVER closes red!
+        # Gold: Rapid Fire locks +$0.35 (covers spread, triggers instantly at +$0.50); SMC locks +$0.50
+        if is_forex:
+            be_lock = max(0.00025, round(spread_usd * 0.85, pip_digits))
+        elif is_btc:
+            be_lock = max(35.0, round(spread_usd * 0.85, pip_digits))
+        else:
+            if is_smc:
+                be_lock = max(0.50, round(max(0.0, float(spread_usd)) * 0.85, pip_digits))
+            else:
+                be_lock = max(0.35, round(min(0.40, max(0.0, float(spread_usd)) * 0.70), pip_digits))
+
+        be_sl = round(entry + be_lock, pip_digits) if side == "BUY" else round(entry - be_lock, pip_digits)
+        order["breakeven_sl_mt5"] = be_sl
+        order["be_lock_usd_dist"] = be_lock
+
+        init_sl = float(order.get("initial_stop_mt5") or order.get("stop_mt5") or 0.0)
+        if init_sl > 0.0:
+            sl_d = abs(entry - init_sl)
+            if sl_d > 0.0:
+                order["initial_sl_dist"] = round(sl_d, pip_digits)
+
+        init_tp = float(order.get("initial_target_mt5") or order.get("target_mt5") or 0.0)
+        if init_tp > 0.0:
+            order["initial_target_mt5"] = round(init_tp, pip_digits)
+            tp_d = abs(init_tp - entry)
+            if tp_d > 0.0:
+                order["initial_tp_dist"] = round(tp_d, pip_digits)
+
+    def queue_ea_action(
+        self,
+        action_type: str,
+        payload: Dict[str, Any],
+        signal_id: str,
+    ) -> None:
+        """Append an EA bridge action to the outbound queue without dropping sibling order events."""
+        for existing in self.pending_ea_actions:
+            if existing.get("signal_id") == signal_id:
+                return
+        self.pending_ea_actions.append(
+            {
+                "action_type": action_type,
+                "payload": dict(payload),
+                "signal_id": signal_id,
+            }
+        )
+
+    def drain_pending_ea_actions(self) -> List[Dict[str, Any]]:
+        """Atomically pop and return all queued EA actions."""
+        if not self.pending_ea_actions:
+            return []
+        actions = list(self.pending_ea_actions)
+        self.pending_ea_actions.clear()
+        return actions
 
     def _sync_primary(self) -> None:
         """Keep active_orders clean and synchronize active_order to the primary slot."""
@@ -77,27 +224,125 @@ class OrderLifecycleManager:
                 self._sync_primary()
                 hist = doc.get("order_history")
                 if isinstance(hist, list):
-                    self.order_history = hist[-50:]
+                    clean_hist = []
+                    ghost_removed = False
+                    for h in hist:
+                        if not isinstance(h, dict):
+                            continue
+                        h_stat = str(h.get("status") or "").upper()
+                        h_reas = str(h.get("close_reason") or "").upper()
+                        is_ghost = ("GHOST" in h_stat or "GHOST" in h_reas or "PURGE" in h_stat or "PURGE" in h_reas)
+                        if is_ghost and not self._has_valid_broker_ticket(h):
+                            ghost_removed = True
+                            continue
+                        clean_hist.append(h)
+                    self.order_history = clean_hist[-50:]
+                    if ghost_removed:
+                        self.save_to_disk()
         except Exception:
             pass
 
     def save_to_disk(self) -> None:
-        """Atomically persist active order state and recent trade history."""
-        try:
-            self._sync_primary()
-            payload = {
-                "saved_at_bkk": _now_bkk_str(),
-                "active_order": self.active_order,
-                "active_orders": self.active_orders,
-                "order_history": self.order_history[-50:],
-            }
-            tmp = self.file_path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, indent=2, ensure_ascii=False)
-                fh.write("\n")
-            os.replace(tmp, self.file_path)
-        except Exception:
-            pass
+        """Atomically and thread-safely persist active order state and recent trade history."""
+        with self._io_lock:
+            try:
+                self._sync_primary()
+                payload = {
+                    "saved_at_bkk": _now_bkk_str(),
+                    "active_order": self.active_order,
+                    "active_orders": self.active_orders,
+                    "order_history": self.order_history[-50:],
+                }
+                tmp = f"{self.file_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, indent=2, ensure_ascii=False)
+                    fh.write("\n")
+                os.replace(tmp, self.file_path)
+            except Exception:
+                pass
+
+    def check_recent_zone_cooldown(
+        self,
+        symbol: str,
+        side: str,
+        entry_price: float,
+        now_ts: Optional[int] = None,
+        strategy_mode: str = "RAPID_FIRE",
+    ) -> Dict[str, Any]:
+        """Prevent re-entering the exact same price zone where a recent trade just hit SL
+        (5 min for Rapid Fire / 10 min for SMC Swing) or just exited via Reversal Profit Lock (3 min)."""
+        sym_u = (symbol or "XAUUSD").upper()
+        side_u = (side or "").upper()
+        cur_ts = int(now_ts or time.time())
+        is_smc = "SMC" in str(strategy_mode or "").upper()
+        sl_cooldown_sec = 600 if is_smc else 300  # 5 min for M1 Rapid Fire, 10 min for M15 SMC Swing
+        is_btc = "BTC" in sym_u
+        is_forex = ("EUR" in sym_u or "GBP" in sym_u or ("USD" in sym_u and "XAU" not in sym_u and not is_btc))
+
+        sl_zone_radius = 35.0 if is_btc else (0.0020 if is_forex else 3.00)
+        sl_close_radius = 25.0 if is_btc else (0.0015 if is_forex else 2.50)
+        rev_zone_radius = 20.0 if is_btc else (0.0012 if is_forex else 1.80)
+
+        # If the most recent trade on this side was profitable (e.g. green scalp or BE+ profit),
+        # the market direction is working — do NOT let older losses block continuous trading!
+        for prev_check in reversed(self.order_history[-10:]):
+            if (
+                str(prev_check.get("symbol") or "XAUUSD").upper() == sym_u
+                and str(prev_check.get("side") or "").upper() == side_u
+                and str(prev_check.get("status") or "").upper() not in ("CANCELLED", "REJECTED", "CLOSED_TEST_CLEANUP")
+            ):
+                if float(prev_check.get("realized_pnl_usd") or 0.0) > 0.0:
+                    return {"blocked": False, "rule": "", "reason_th": ""}
+                break
+
+        for prev in reversed(self.order_history[-25:]):
+            p_sym = str(prev.get("symbol") or "XAUUSD").upper()
+            p_side = str(prev.get("side") or "").upper()
+            if p_sym != sym_u or p_side != side_u:
+                continue
+            p_status = str(prev.get("status") or "").upper()
+            if p_status in ("CANCELLED", "REJECTED", "CLOSED_TEST_CLEANUP") or "GHOST" in p_status:
+                continue
+
+            closed_ts = int(prev.get("closed_ts") or prev.get("created_ts") or 0)
+            if closed_ts <= 0 or closed_ts > cur_ts + 60:
+                continue
+            age_sec = max(0, cur_ts - closed_ts)
+            prev_entry = float(prev.get("filled_price") or prev.get("entry_mt5") or 0.0)
+            prev_close = float(prev.get("close_price") or prev_entry)
+            pnl_usd = float(prev.get("realized_pnl_usd") or 0.0)
+            close_reason = str(prev.get("close_reason") or "").upper()
+
+            # Rule 1: SL / Loss-Zone Guard (5 min Rapid / 10 min SMC, within ±$3.00 of losing entry or ±$2.50 of SL close)
+            if pnl_usd < -0.10 and age_sec < sl_cooldown_sec:
+                d_entry = abs(entry_price - prev_entry) if prev_entry > 0 else 999999.0
+                d_close = abs(entry_price - prev_close) if prev_close > 0 else 999999.0
+                if d_entry <= sl_zone_radius or d_close <= sl_close_radius:
+                    mins_left = max(1, (sl_cooldown_sec - age_sec + 59) // 60)
+                    return {
+                        "blocked": True,
+                        "rule": "SL_LOSS_ZONE_GUARD",
+                        "reason_th": (
+                            f"⛔ กันเข้าซ้ำโซนเดิมที่เพิ่งชน SL ({side_u} @ {prev_entry:.2f}, ขาดทุน ${pnl_usd:.2f}): "
+                            f"ราคาปัจจุบัน {entry_price:.2f} ยังติดโซนเดิม — รอฉีกพ้น ${sl_zone_radius:.2f} หรือพักอีก ~{mins_left} นาที"
+                        ),
+                    }
+
+            # Rule 2: Post-Reversal-Exit Cooldown (3 min / 180s, within ±$1.80 of reversal exit)
+            if ("REVERSAL" in close_reason or "REVERSAL" in p_status) and age_sec < 180:
+                d_rev = abs(entry_price - prev_close) if prev_close > 0 else 999999.0
+                if d_rev <= rev_zone_radius:
+                    secs_left = max(1, 180 - age_sec)
+                    return {
+                        "blocked": True,
+                        "rule": "POST_REVERSAL_COOLDOWN",
+                        "reason_th": (
+                            f"⛔ พักโซนหลังเพิ่งชิงปิดหนีกลับตัว ({side_u} @ {prev_close:.2f}): "
+                            f"งดยิงทิศเดิมซ้ำจุดเดิมอีก {secs_left} วินาที หรือรอราคาฉีกพ้น ${rev_zone_radius:.2f}"
+                        ),
+                    }
+
+        return {"blocked": False, "rule": "", "reason_th": ""}
 
     def has_active_order(self, symbol: Optional[str] = None, strategy_mode: Optional[str] = None) -> bool:
         """Check if any order is currently active (waiting for fill or currently live in MT5).
@@ -163,7 +408,11 @@ class OrderLifecycleManager:
             if len(self.active_orders) >= 10:
                 return None
 
-        # Only accept setups that passed risk gate and have a valid direction
+        # Only accept setups that passed risk gate and have a valid direction & non-zero lot size
+        if str(risk_ticket.get("verdict") or "").upper() == "REJECT":
+            return None
+        if float(risk_ticket.get("lot_size") or 0.0) <= 0.0:
+            return None
         side = str(risk_ticket.get("side") or setup.get("side") or "").upper()
         if side not in ("BUY", "SELL"):
             return None
@@ -189,8 +438,8 @@ class OrderLifecycleManager:
         stop_mt5 = r_sym(risk_ticket.get("stop_mt5"))
         tp1_mt5 = r_sym(risk_ticket.get("tp1_mt5"))
         target_mt5 = r_sym(risk_ticket.get("target_mt5"))
-        lot_size = float(risk_ticket.get("lot_size") or 0.10)
-        actual_risk_usd = float(risk_ticket.get("actual_risk_usd") or 50.0)
+        lot_size = float(risk_ticket.get("lot_size") or 0.01)
+        actual_risk_usd = float(risk_ticket.get("actual_risk_usd") or round(lot_size * abs(entry_mt5 - (stop_mt5 or entry_mt5)) * contract_size, 2))
         reward_risk = float(risk_ticket.get("reward_risk") or 1.5)
 
         now_ts = int(time.time())
@@ -234,6 +483,12 @@ class OrderLifecycleManager:
             "stop_mt5": stop_mt5,
             "initial_stop_mt5": stop_mt5,
             "initial_sl_dist": abs(entry_mt5 - stop_mt5),
+            "initial_target_mt5": target_mt5,
+            "initial_tp_dist": abs(target_mt5 - entry_mt5),
+            "desired_stop_mt5": stop_mt5,
+            "desired_target_mt5": target_mt5,
+            "ratchet_stage": 0,
+            "tp_compression_stage": 0,
             "trailing_step_index": 0,
             "tp1_mt5": tp1_mt5,
             "target_mt5": target_mt5,
@@ -249,6 +504,7 @@ class OrderLifecycleManager:
             "allocation_factor": float(setup.get("allocation_factor") or 1.0),
             "mtf_sr_context": setup.get("mtf_sr_context") or {},
             "candle_signal": setup.get("candle_signal") or {},
+            "candle_timing": setup.get("candle_timing") or {},
             "pattern_signal": setup.get("pattern_signal") or {},
             "created_ts": now_ts,
             "created_bkk": _now_bkk_str(now_ts),
@@ -260,6 +516,8 @@ class OrderLifecycleManager:
             "floating_pnl_usd": 0.0,
             "floating_pnl_r": 0.0,
             "highest_pnl_r": 0.0,
+            "highest_pnl_usd": 0.0,
+            "highest_tp_progress": 0.0,
             "lowest_pnl_r": 0.0,
             "closed_ts": None,
             "close_price": None,
@@ -271,11 +529,40 @@ class OrderLifecycleManager:
             ),
         }
 
+        self._recompute_order_anchors(order)
+
+        # Multi-Order / Twin Order Architecture:
+        # User requested: "และถ้าอยากถือยาวก็ถือได้แต่ควรเปิดไม้เล็กด้วยไม้เล็กก็เก็บกำไรน้อยไปๆ"
+        # When an SMC Swing order is registered, automatically spawn a twin Scalp Harvester order with TP1!
+        new_orders = [order]
+        twin_enabled = bool(kwargs.get("twin_order", True))
+        if twin_enabled and strat_tag == "SMC_SWING" and tp1_mt5 > 0.0 and abs(tp1_mt5 - entry_mt5) >= 0.70:
+            twin_id = f"K79-{sym}-TWN-{side}-{now_ts}"
+            twin_order = dict(order)
+            twin_order["order_id"] = twin_id
+            twin_order["order_index"] = len(self.active_orders) + 2
+            twin_order["strategy_badge"] = "⚡ Micro Scalp"
+            twin_order["purpose"] = "SCALP_HARVEST"
+            twin_order["purpose_th"] = "ไม้สเกลป์เก็บกำไรสั้น"
+            twin_order["target_mt5"] = tp1_mt5
+            twin_order["initial_target_mt5"] = tp1_mt5
+            twin_order["initial_tp_dist"] = abs(tp1_mt5 - entry_mt5)
+            twin_order["desired_target_mt5"] = tp1_mt5
+            twin_order["comment"] = f"K79-TWN-{side}"
+            twin_order["lot_size"] = round(min(lot_size, 0.01), 2)
+            twin_order["management_note_th"] = (
+                f"⚡ ไม้สเกลป์เก็บกำไรสั้น ({order_type_str}) — ตั้งเป้า TP1 ที่ {tp1_mt5} เพื่อเก็บกำไรเข้ากระเป๋าก่อน"
+                if is_filled
+                else f"⏳ ตั้งคำสั่ง {order_type_str} (ไม้สเกลป์เก็บกำไรสั้น) ที่ราคา {entry_mt5} — รอเก็บรอบสั้นที่ TP1 ({tp1_mt5})"
+            )
+            self._recompute_order_anchors(twin_order)
+            new_orders.append(twin_order)
+
         # Remove previous order only for the same symbol AND the same strategy_mode
         self.active_orders = [
             o for o in self.active_orders
             if not (o.get("symbol", "XAUUSD").upper() == sym and str(o.get("strategy_mode", "SMC_SWING")).upper() == strat_tag)
-        ] + [order]
+        ] + new_orders
         self._sync_primary()
         self.last_event = {
             "type": "NEW_ORDER_REGISTERED",
@@ -343,19 +630,32 @@ class OrderLifecycleManager:
         is_rapid_order = bool(primary.get("is_rapid_fire")) or str(primary.get("trading_style") or "").lower() == "rapid_fire_test"
         is_robot_order = bool(primary.get("is_robot_scalper")) or str(primary.get("trading_style") or "").lower() == "robot_scalper"
         base_primary_lot = float(primary.get("lot_size") or 0.01)
-        if is_robot_order:
-            lot = 0.01
+        if is_robot_order or is_rapid_order:
+            lot = round(min(base_primary_lot, 0.01), 2)
         elif lot_size is not None and float(lot_size) > 0:
             lot = round(max(0.01, float(lot_size)), 2)
         elif purp == "RECOVERY":
-            lot = 0.01 if is_rapid_order else round(max(0.01, base_primary_lot * 0.5), 2)
+            lot = round(max(0.01, base_primary_lot * 0.5), 2)
         else:
-            lot = round(max(0.01, base_primary_lot * 0.5 if is_rapid_order else base_primary_lot), 2)
-        actual_risk = max(1.0, float(primary.get("actual_risk_usd") or 50.0))
+            lot = round(max(0.01, base_primary_lot), 2)
 
         sub_sym = str(primary.get("symbol") or "XAUUSD").upper()
         sub_csize = float(primary.get("contract_size") or (1.0 if "BTC" in sub_sym else 100.0))
         sub_digits = int(primary.get("pip_digits") or (5 if ("EUR" in sub_sym or "GBP" in sub_sym) else 2))
+
+        sub_sl_dist = abs(actual_entry - sl) if sl else 0.0
+        sub_tp_dist = abs(tp - actual_entry) if tp else 0.0
+        actual_risk = (
+            round(max(0.10, lot * sub_sl_dist * sub_csize), 2)
+            if sub_sl_dist > 0.0
+            else max(1.0, float(primary.get("actual_risk_usd") or 50.0))
+        )
+        pot_profit = (
+            round(max(0.10, lot * sub_tp_dist * sub_csize), 2)
+            if sub_tp_dist > 0.0
+            else float(primary.get("potential_profit_usd") or 100.0)
+        )
+        sub_rr = round(pot_profit / max(0.01, actual_risk), 2)
 
         sub_order = {
             "order_id": order_id,
@@ -383,8 +683,8 @@ class OrderLifecycleManager:
             "breakeven_sl_mt5": r2(actual_entry),
             "lot_size": lot,
             "actual_risk_usd": actual_risk,
-            "potential_profit_usd": float(primary.get("potential_profit_usd") or 100.0),
-            "reward_risk": float(primary.get("reward_risk") or 1.5),
+            "potential_profit_usd": pot_profit,
+            "reward_risk": sub_rr,
             "created_ts": now_ts,
             "created_bkk": _now_bkk_str(now_ts),
             "filled_ts": now_ts if is_market else None,
@@ -420,6 +720,70 @@ class OrderLifecycleManager:
         self.save_to_disk()
         return sub_order
 
+    def _can_afford_sub_order(
+        self,
+        side: str,
+        current_price: float,
+        sub_lot: float,
+        sub_sl: float,
+        atr: float,
+        config: Optional[Dict[str, Any]],
+        is_btc: bool,
+        is_rapid_order: bool,
+    ) -> Dict[str, Any]:
+        """Compute active open basket SL risk, new order SL+spread cost, and margin before adding any sub-order."""
+        cfg_root = config or {}
+        multi_cfg = cfg_root.get("multi_order") or {}
+        balance = max(1.0, float(cfg_root.get("account_balance") or 5000.0))
+        leverage = max(1.0, float(cfg_root.get("leverage") or 100.0))
+        primary = self.active_orders[0]
+        c_size = float(primary.get("contract_size") or (1.0 if is_btc else 100.0))
+        point_size = float(primary.get("point_size") or (0.00001 if ("EUR" in str(primary.get("symbol", "")).upper() or "GBP" in str(primary.get("symbol", "")).upper()) else 0.01))
+        def_spread_pts = 1500.0 if is_btc else 25.0
+        spread_pts = float(cfg_root.get("broker_spread_points_btc" if is_btc else "broker_spread_points") or def_spread_pts)
+        spread_usd = round(spread_pts * point_size, 5)
+        new_spread_cost_usd = round(sub_lot * spread_usd * c_size, 2)
+
+        open_risk_usd = 0.0
+        used_margin = 0.0
+        for o in self.active_orders:
+            o_lot = float(o.get("lot_size") or 0.01)
+            o_ent = float(o.get("filled_price") or o.get("entry_mt5") or current_price)
+            o_sl = float(o.get("desired_stop_mt5") or o.get("stop_mt5") or 0.0)
+            used_margin += (o_lot * c_size * o_ent) / leverage
+            if o_sl > 0.0:
+                risk_dist = (o_ent - o_sl) if side == "BUY" else (o_sl - o_ent)
+                open_risk_usd += max(0.0, risk_dist) * o_lot * c_size
+
+        new_sl_dist = max(abs(current_price - sub_sl), max(10.0, atr) if is_btc else 0.50) if sub_sl > 0.0 else max(1.50, 1.2 * atr)
+        new_order_cost_usd = round((sub_lot * new_sl_dist * c_size) + new_spread_cost_usd, 2)
+        new_margin = round((sub_lot * c_size * current_price) / leverage, 2)
+
+        raw_bundle_pct = float(multi_cfg.get("max_bundle_drawdown_pct") or 0.0)
+        if balance < 150.0 and not is_btc:
+            max_basket_risk_usd = min(5.50, max(3.50, balance * 0.08))
+        elif raw_bundle_pct > 0.0:
+            max_basket_risk_usd = balance * (raw_bundle_pct / 100.0)
+        elif is_rapid_order:
+            max_basket_risk_usd = balance * 0.045
+        else:
+            max_basket_risk_usd = balance * 0.08
+
+        max_loss_cfg = float(cfg_root.get("max_loss_usd") or 0.0)
+        if max_loss_cfg > 0.0:
+            max_basket_risk_usd = min(max_basket_risk_usd, max_loss_cfg * 0.50)
+
+        projected_risk_usd = round(open_risk_usd + new_order_cost_usd, 2)
+        projected_margin_usd = round(used_margin + new_margin, 2)
+        allowed = (projected_risk_usd <= max_basket_risk_usd) and (projected_margin_usd <= balance * 0.40)
+        return {
+            "allowed": allowed,
+            "projected_risk_usd": projected_risk_usd,
+            "max_basket_risk_usd": round(max_basket_risk_usd, 2),
+            "new_spread_cost_usd": new_spread_cost_usd,
+            "projected_margin_usd": projected_margin_usd,
+        }
+
     def check_and_apply_auto_multi_order(
         self,
         current_price: float,
@@ -432,8 +796,8 @@ class OrderLifecycleManager:
         config: Optional[Dict[str, Any]] = None,
         ts: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Autonomously scan for recovery/DCA (แก้ไม้) or scale-in (ทำกำไรเพิ่ม) opportunities
-        and automatically register additional orders without closing existing active orders."""
+        """Autonomously scan for cost-controlled recovery/DCA (แก้ไม้) or scale-in (ทำกำไรเพิ่ม)
+        opportunities with anti-clustering spacing and MTF wick/wall safety."""
         if not self.has_active_order():
             return None
 
@@ -449,10 +813,15 @@ class OrderLifecycleManager:
         rs_cfg = (config or {}).get("robot_scalper") or {}
         is_btc = "BTC" in str(primary.get("symbol", "")).upper()
 
-        if is_rapid_order and rf_cfg:
-            max_orders = int(rf_cfg.get("max_concurrent_orders") or 10)
-            min_spacing = float(rf_cfg.get("min_spacing_usd_btc" if is_btc else "min_spacing_usd") or (15.0 if is_btc else 0.30))
-            cooldown = int(rf_cfg.get("cooldown_seconds") or 3)
+        if is_rapid_order:
+            max_orders = int(rf_cfg.get("max_concurrent_orders") or 3)
+            cfg_spacing = rf_cfg.get("min_spacing_usd_btc" if is_btc else "min_spacing_usd")
+            default_spacing = 15.0 if is_btc else max(1.50, round(0.60 * atr, 2))
+            min_spacing = float(cfg_spacing) if cfg_spacing is not None else default_spacing
+            # Enforce safe live spacing floor when multiple positions or live MT5 ticket exist
+            if not is_btc and (primary.get("broker_ticket") or len(self.active_orders) >= 2):
+                min_spacing = max(min_spacing, 1.20)
+            cooldown = int(rf_cfg["cooldown_seconds"]) if "cooldown_seconds" in rf_cfg else 30
         elif is_robot_order and rs_cfg:
             max_orders = int(rs_cfg.get("max_concurrent_orders") or 5)
             min_spacing = float(rs_cfg.get("min_spacing_usd_btc" if is_btc else "min_spacing_usd") or (80.0 if is_btc else 1.50))
@@ -460,7 +829,7 @@ class OrderLifecycleManager:
         else:
             max_orders = int(cfg.get("max_concurrent_orders") or 3)
             min_spacing = float(cfg.get("min_spacing_usd") or max(2.50, 0.8 * atr))
-            cooldown = int(cfg.get("cooldown_seconds") or 30)
+            cooldown = int(cfg["cooldown_seconds"]) if "cooldown_seconds" in cfg else 30
 
         if len(self.active_orders) >= max_orders:
             return None
@@ -469,18 +838,25 @@ class OrderLifecycleManager:
         if (now_ts - getattr(self, "last_order_add_ts", 0)) < cooldown:
             return None
 
+        st = structure or {}
+        st_smc = smc or {}
         primary_entry = float(primary.get("filled_price") or primary.get("entry_mt5") or current_price)
         stop_p = float(primary.get("stop_mt5") or 0.0)
         target_p = float(primary.get("target_mt5") or 0.0)
 
-        # Sideway Guard for Rapid Fire: Strictly disallow DCA recovery or scaling in consolidation/sideway
-        st_trend = structure.get("trend") or {}
+        # MTF Sideway Guard for Rapid Fire: Strictly disallow DCA recovery or scaling in consolidation/sideway
+        st_trend = st.get("trend") or {}
         st_regime = str(st_trend.get("regime") or "").upper()
-        st_bias = str(st_trend.get("bias") or structure.get("current_bias") or "").upper()
-        st_vf = structure.get("volume_flow") or {}
+        st_bias = str(st_trend.get("bias") or st.get("current_bias") or "").upper()
+        st_vf = st.get("volume_flow") or {}
         st_rng_ratio = st_vf.get("range_expansion_ratio")
+        mtf_data = st_smc.get("mtf") or {}
+        mtf_reg = mtf_data.get("mtf_regime") or {}
+        mtf_wick = mtf_data.get("mtf_wick_rejection") or {}
+
         is_sideway = bool(
             primary.get("is_sideway")
+            or mtf_reg.get("is_mtf_sideway")
             or "RANGING" in st_regime
             or "SIDEWAY" in st_regime
             or st_bias in ("NEUTRAL", "CHOP", "SIDEWAY")
@@ -489,18 +865,25 @@ class OrderLifecycleManager:
             or (st_rng_ratio is not None and float(st_rng_ratio) < 0.78)
         )
         if is_rapid_order and is_sideway:
-            # In sideway/consolidation, stick strictly to single-order quick in / quick out (no DCA, no scale)
             return None
 
-        # Check distance from all existing active orders to prevent clustering (skip for rapid-fire demo)
-        if not is_rapid_order:
-            for o in self.active_orders:
-                o_entry = float(o.get("filled_price") or o.get("entry_mt5") or current_price)
-                if abs(current_price - o_entry) < min_spacing:
-                    return None
+        # MTF Candlestick Wick Rejection / Pattern Veto / Wall Safety Guard for Sub-Orders
+        if (side == "BUY" and mtf_wick.get("block_buy_by_htf_wick")) or (side == "SELL" and mtf_wick.get("block_sell_by_htf_wick")):
+            return None
+        ts_setup = st_smc.get("trade_setup") or {}
+        if str(ts_setup.get("side") or side).upper() == side and (
+            ts_setup.get("htf_wick_blocked")
+            or ts_setup.get("pattern_gate_blocked")
+            or ts_setup.get("mtf_wall_blocked")
+        ):
+            return None
 
-        st = structure or {}
-        st_smc = smc or {}
+        # Anti-clustering distance check across ALL existing active orders (never allow stacked orders in 30 cents)
+        for o in self.active_orders:
+            o_entry = float(o.get("filled_price") or o.get("entry_mt5") or current_price)
+            if abs(current_price - o_entry) < min_spacing:
+                return None
+
         bar_hi = high if high is not None else current_price
         bar_lo = low if low is not None else current_price
 
@@ -560,30 +943,39 @@ class OrderLifecycleManager:
                         )
                     return ev
 
-        # ---------------- 0.9 Rapid Scalp Production Scaling (Momentum Expansion) ----------------
-        if is_rapid_order and len(self.active_orders) < max_orders:
-            rf_cfg = (config or {}).get("rapid_fire_test") or {}
-            target_dist = float(rf_cfg.get("target_tp_usd") or max(0.80, 1.2 * atr))
-            sl_dist = float(rf_cfg.get("hard_sl_usd") or max(1.20, 1.5 * atr))
+        # ---------------- 0.9 Rapid Scalp Production Scaling (Cost-Controlled Momentum Expansion) ----------------
+        if is_rapid_order and cfg.get("scale_in_enabled", True) and len(self.active_orders) < max_orders:
+            target_dist = float(rf_cfg.get("target_tp_usd") or max(1.20, 1.2 * atr))
+            sl_dist = float(rf_cfg.get("hard_sl_usd") or max(1.50, 1.5 * atr))
             sub_sl = r2(current_price - sl_dist if side == "BUY" else current_price + sl_dist)
             sub_tp = r2(current_price + target_dist if side == "BUY" else current_price - target_dist)
-            lot = 0.01
+            lot = round(min(float(primary.get("lot_size") or 0.01), 0.01), 2)
 
-            # Prevent clustering: must be at least min_spacing away from all existing active orders
-            too_close = any(
-                abs(current_price - float(o.get("filled_price") or o.get("entry_mt5") or current_price)) < min_spacing
-                for o in self.active_orders
+            cost_eval = self._can_afford_sub_order(
+                side=side,
+                current_price=current_price,
+                sub_lot=lot,
+                sub_sl=sub_sl,
+                atr=atr,
+                config=config,
+                is_btc=is_btc,
+                is_rapid_order=True,
             )
-
-            # Pyramiding condition: only add scale-in orders when previous position is in profit / moving favorably
             primary_floating = float(primary.get("floating_pnl_usd") or 0.0)
-            is_favorable = primary_floating >= 0.10 or (
-                (side == "BUY" and current_price >= primary_entry + (min_spacing * 0.8))
-                or (side == "SELL" and current_price <= primary_entry - (min_spacing * 0.8))
+            any_be_locked = any(bool(o.get("sl_moved_breakeven")) for o in self.active_orders)
+            spread_cover_usd = max(1.00, cost_eval["new_spread_cost_usd"] * 2.5)
+            is_covered_profit = any_be_locked or primary_floating >= spread_cover_usd
+
+            aligned_move = (
+                (side == "BUY" and current_price >= primary_entry + min_spacing)
+                or (side == "SELL" and current_price <= primary_entry - min_spacing)
             )
 
-            if not too_close and is_favorable:
-                trigger_reason = f"⚡ ขยายไม้ทำกำไรตามโมเมนตัม SMC (Rapid Scale #{len(self.active_orders) + 1}/{max_orders})"
+            if cost_eval["allowed"] and is_covered_profit and aligned_move:
+                trigger_reason = (
+                    f"⚡ ขยายไม้โมเมนตัมคุมต้นทุน (Rapid Scale #{len(self.active_orders) + 1}/{max_orders} • "
+                    f"NetRisk ${cost_eval['projected_risk_usd']:.2f}/${cost_eval['max_basket_risk_usd']:.2f})"
+                )
                 sub = self.add_sub_order(
                     purpose="RAPID_SCALE",
                     execution_type="MARKET",
@@ -595,7 +987,7 @@ class OrderLifecycleManager:
                 )
                 if sub:
                     sub["trigger_reason"] = trigger_reason
-                    sub["management_note_th"] = f"⚡ ขยายไม้ตามโมเมนตัม SMC @ {current_price:.2f}"
+                    sub["management_note_th"] = f"⚡ ขยายไม้ตามโมเมนตัมคุมต้นทุน @ {current_price:.2f}"
                     self.last_order_add_ts = now_ts
                     self.last_event = {
                         "type": "AUTO_ORDER_ADDED",
@@ -605,12 +997,12 @@ class OrderLifecycleManager:
                         "side": side,
                         "entry_price": current_price,
                         "trigger_reason": trigger_reason,
-                        "message": f"⚡ Rapid Scalp: ออกไม้ขยายกำไร {side} @ {current_price:.2f}",
+                        "message": f"⚡ Rapid Scalp: ออกไม้ขยายกำไรคุมต้นทุน {side} @ {current_price:.2f}",
                     }
                     self.save_to_disk()
                     return self.last_event
 
-        # ---------------- 1. Recovery Opportunity (แก้ไม้ DCA) ----------------
+        # ---------------- 1. Recovery Opportunity (แก้ไม้ DCA แบบคุมต้นทุนและมีสัญญาณเทคนิค) ----------------
         max_recovery_orders = int(cfg.get("max_recovery_orders") or 1)
         current_recovery_count = sum(
             1 for o in self.active_orders if str(o.get("purpose") or "").upper() == "RECOVERY"
@@ -679,19 +1071,29 @@ class OrderLifecycleManager:
                     elif side == "SELL" and (rsi_val >= 66.0 or stoch_k >= 78.0):
                         trigger_reason = f"RSI อยู่ในโซนซื้อมากเกินไป (Overbought {rsi_val:.1f})"
 
-                # Trigger E: Lower / Upper shadow rejection
-                if not trigger_reason and abs(bar_hi - bar_lo) > 0.05:
+                # Trigger E: Genuine Lower / Upper shadow rejection (ignore tiny micro-tick noise < 0.35x ATR)
+                min_wick_rng = max(0.0001 if atr < 0.1 else 0.45, 0.35 * atr)
+                if not trigger_reason and abs(bar_hi - bar_lo) >= min_wick_rng:
                     candle_rng = abs(bar_hi - bar_lo)
                     if side == "BUY" and (min(current_price, bar_hi) - bar_lo) / candle_rng >= 0.40:
                         trigger_reason = "เกิดไส้เทียนล่างปฏิเสธราคา (Wick Rejection)"
                     elif side == "SELL" and (bar_hi - max(current_price, bar_lo)) / candle_rng >= 0.40:
                         trigger_reason = "เกิดไส้เทียนบนปฏิเสธราคา (Wick Rejection)"
 
-                if not trigger_reason and is_rapid_order:
-                    trigger_reason = f"🧪 ยิงไม้แก้ต่อเนื่อง Demo ({min_spacing:.2f} USD Spacing)"
-
                 if trigger_reason:
                     lot = 0.01 if (is_robot_order or is_rapid_order) else float(primary.get("lot_size") or 0.10)
+                    cost_eval = self._can_afford_sub_order(
+                        side=side,
+                        current_price=current_price,
+                        sub_lot=lot,
+                        sub_sl=stop_p,
+                        atr=atr,
+                        config=config,
+                        is_btc=is_btc,
+                        is_rapid_order=is_rapid_order,
+                    )
+                    if not cost_eval["allowed"]:
+                        return None
                     sub = self.add_sub_order(
                         purpose="RECOVERY",
                         execution_type="MARKET",
@@ -700,7 +1102,7 @@ class OrderLifecycleManager:
                     )
                     if sub:
                         sub["trigger_reason"] = trigger_reason
-                        label_mode = "🧪 ยิงไม้แก้ Demo" if is_rapid_order else "🤖 AI เปิดไม้แก้ (DCA)"
+                        label_mode = "🛡️ ไม้แก้ Rapid คุมต้นทุน" if is_rapid_order else "🤖 AI เปิดไม้แก้ (DCA)"
                         sub["management_note_th"] = f"{label_mode} @ {current_price:.2f} — {trigger_reason}"
                         self.last_order_add_ts = now_ts
                         self.last_event = {
@@ -717,9 +1119,9 @@ class OrderLifecycleManager:
                         return self.last_event
 
         # ---------------- 2. Scale-in Opportunity (ทำกำไรเพิ่ม) ----------------
-        if cfg.get("scale_in_enabled", True):
+        if not is_rapid_order and cfg.get("scale_in_enabled", True):
             primary_flt_r = float(primary.get("floating_pnl_r") or 0.0)
-            in_profit = (primary_flt_r >= 0.15) if is_rapid_order else (primary_flt_r >= 0.60 or primary.get("tp1_hit") or primary.get("sl_moved_breakeven"))
+            in_profit = (primary_flt_r >= 0.60 or primary.get("tp1_hit") or primary.get("sl_moved_breakeven"))
 
             aligned_direction = False
             if side == "BUY" and current_price >= (primary_entry + min_spacing):
@@ -729,16 +1131,14 @@ class OrderLifecycleManager:
 
             if in_profit and aligned_direction:
                 trend_bias = (st.get("trend") or {}).get("bias")
-                is_trend_aligned = True if is_rapid_order else ((side == "BUY" and trend_bias == "BULLISH") or (side == "SELL" and trend_bias == "BEARISH"))
+                is_trend_aligned = (side == "BUY" and trend_bias == "BULLISH") or (side == "SELL" and trend_bias == "BEARISH")
 
                 trigger_reason = None
                 ema_info = st.get("ema") or {}
                 ema20 = float(ema_info.get("ema20") or 0.0)
 
                 if is_trend_aligned:
-                    if is_rapid_order:
-                        trigger_reason = f"🧪 ยิงไม้ทำกำไรต่อเนื่อง Demo ({min_spacing:.2f} USD Spacing)"
-                    elif side == "BUY" and ema20 > 0 and current_price >= ema20:
+                    if side == "BUY" and ema20 > 0 and current_price >= ema20:
                         trigger_reason = "เทรนด์แข็งแกร่ง ยืนเหนือ EMA20 พร้อมขยายกำไร"
                     elif side == "SELL" and ema20 > 0 and current_price <= ema20:
                         trigger_reason = "เทรนด์แข็งแกร่ง อยู่ใต้ EMA20 พร้อมขยายกำไร"
@@ -765,7 +1165,19 @@ class OrderLifecycleManager:
 
                 if trigger_reason:
                     prim_lot = float(primary.get("lot_size") or 0.01)
-                    lot = 0.01 if is_robot_order else (round(max(0.01, prim_lot * 0.5), 2) if is_rapid_order else prim_lot)
+                    lot = 0.01 if is_robot_order else prim_lot
+                    cost_eval = self._can_afford_sub_order(
+                        side=side,
+                        current_price=current_price,
+                        sub_lot=lot,
+                        sub_sl=stop_p,
+                        atr=atr,
+                        config=config,
+                        is_btc=is_btc,
+                        is_rapid_order=False,
+                    )
+                    if not cost_eval["allowed"]:
+                        return None
                     sub = self.add_sub_order(
                         purpose="SCALE_IN",
                         execution_type="MARKET",
@@ -774,7 +1186,7 @@ class OrderLifecycleManager:
                     )
                     if sub:
                         sub["trigger_reason"] = trigger_reason
-                        label_mode = "🧪 ยิงไม้ทำกำไร Demo" if is_rapid_order else "🤖 AI เปิดไม้ทำกำไร (Scale)"
+                        label_mode = "🤖 AI เปิดไม้ทำกำไร (Scale)"
                         sub["management_note_th"] = f"{label_mode} @ {current_price:.2f} — {trigger_reason}"
                         self.last_order_add_ts = now_ts
                         self.last_event = {
@@ -887,14 +1299,17 @@ class OrderLifecycleManager:
         config: Optional[Dict[str, Any]] = None,
         symbol: str = "XAUUSD",
         market_context: Optional[Dict[str, Any]] = None,
+        mt5_open_positions: Optional[List[Dict[str, Any]]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Evaluate active orders against the latest price tick / candle bar.
-        Returns the last significant state transition event if occurred."""
+        Returns the last significant state transition event if occurred, and populates
+        `self.pending_ea_actions` with all MT5 MODIFY_ORDER / CLOSE_ORDER actions."""
         if not self.has_active_order():
             return None
 
         # Check Robot Basket Drawdown circuit breaker before normal evaluations
         acc_bal = float((config or {}).get("account_balance") or 5000.0)
+        is_small_account = acc_bal < 250.0
         basket_cut = self.check_robot_basket_drawdown(
             current_price=current_price,
             account_balance=acc_bal,
@@ -912,6 +1327,13 @@ class OrderLifecycleManager:
         now_ts = int(ts) if (ts is not None and int(ts) <= wall_ts + 60) else wall_ts
         last_event = None
 
+        # Map freshest live MT5 open positions by ticket so PnL/SL/TP/Entry are 100% real (net of broker spread)
+        mt5_pos_map: Dict[str, Dict[str, Any]] = {}
+        for p in (mt5_open_positions or []):
+            tk = str(p.get("ticket") or "").strip()
+            if tk:
+                mt5_pos_map[tk] = p
+
         sym_u = (symbol or "XAUUSD").upper()
         remaining_orders = []
         for order in self.active_orders:
@@ -919,6 +1341,37 @@ class OrderLifecycleManager:
             if order_sym != sym_u:
                 remaining_orders.append(order)
                 continue
+
+            # Sync real MT5 position telemetry right inside tick evaluation if available
+            bt_key = str(order.get("broker_ticket") or "").strip()
+            is_forex = ("EUR" in order_sym or "GBP" in order_sym or ("USD" in order_sym and "XAU" not in order_sym and "BTC" not in order_sym))
+            is_btc = "BTC" in order_sym
+            pip_digits = int(order.get("pip_digits") or (5 if is_forex else 2))
+            if bt_key and bt_key in mt5_pos_map:
+                mpos = mt5_pos_map[bt_key]
+                if mpos.get("profit") is not None:
+                    order["mt5_real_pnl_usd"] = round(float(mpos["profit"]), 2)
+                    order["mt5_real_pnl_ts"] = wall_ts
+                m_open = float(mpos.get("open_price") or 0.0)
+                if m_open > 0.0:
+                    order["mt5_real_open_price"] = round(m_open, pip_digits)
+                    if abs(m_open - float(order.get("filled_price") or order.get("entry_mt5") or 0.0)) > (0.00005 if is_forex else 0.05):
+                        order["entry_mt5"] = round(m_open, pip_digits)
+                        order["filled_price"] = round(m_open, pip_digits)
+                        self._recompute_order_anchors(order)
+                m_sl = float(mpos.get("sl") or 0.0)
+                if m_sl > 0.0:
+                    order["mt5_real_sl"] = round(m_sl, pip_digits)
+                m_tp = float(mpos.get("tp") or 0.0)
+                if m_tp > 0.0:
+                    order["mt5_real_tp"] = round(m_tp, pip_digits)
+                m_vol = float(mpos.get("lots") or mpos.get("volume") or mpos.get("lot") or 0.0)
+                if m_vol > 0.0 and abs(m_vol - float(order.get("lot_size") or 0.0)) > 0.005:
+                    order["lot_size"] = round(m_vol, 2)
+
+            # Ensure anchors (breakeven_sl_mt5, initial_target_mt5, initial_tp_dist) are always valid
+            if not order.get("initial_target_mt5") or not order.get("initial_tp_dist"):
+                self._recompute_order_anchors(order)
 
             side = order["side"]
             entry = float(order["entry_mt5"])
@@ -931,7 +1384,6 @@ class OrderLifecycleManager:
             rr = float(order.get("reward_risk") or 1.5)
             be_sl = float(order.get("breakeven_sl_mt5") or entry)
             invalidation = float(order.get("scenario_c_invalidation_mt5") or stop)
-            pip_digits = int(order.get("pip_digits") or (5 if ("EUR" in order_sym or "GBP" in order_sym) else 2))
             is_ea_managed = bool(order.get("ea_dispatch_status") or order.get("broker_ticket"))
 
             # ---------------- Case 1: PENDING LIMIT ORDER ----------------
@@ -939,8 +1391,16 @@ class OrderLifecycleManager:
                 dist = abs(current_price - entry)
                 order["distance_to_entry_usd"] = round(dist, pip_digits)
 
-                # If order was dispatched to MT5, require MT5 ticket confirmation before filling virtually
-                if is_ea_managed and not order.get("broker_ticket"):
+                # Live MT5 Adopted Pending Orders (Manual or already live in MT5):
+                # NEVER virtually fill or auto-cancel them! Keep them visible on Dashboard until
+                # MT5 actually fills or deletes them (user can cancel anytime via Dashboard button).
+                if order.get("ea_dispatch_status") == "ADOPTED_MT5" or order.get("is_manual_mt5"):
+                    remaining_orders.append(order)
+                    continue
+
+                # If order was dispatched to MT5 or has a live MT5 ticket:
+                # NEVER virtually fill it based on local ticks! Wait for MT5 EA to report it in open_positions!
+                if is_ea_managed or order.get("broker_ticket"):
                     remaining_orders.append(order)
                     continue
 
@@ -1003,7 +1463,25 @@ class OrderLifecycleManager:
                         order["close_price"] = current_price
                         order["close_reason"] = reason
                         order["management_note_th"] = note_th
-                        self.order_history.append(dict(order))
+                        # Queue real MT5 OrderDelete so pending order is actually removed on broker!
+                        if order.get("broker_ticket"):
+                            self.queue_ea_action(
+                                "CLOSE_ORDER",
+                                {"ticket": int(order["broker_ticket"]), "symbol": order_sym},
+                                signal_id=f"{order['order_id']}-CANCEL",
+                            )
+                        # Deduplicate CANCELLED entries in order_history
+                        bt_chk = str(order.get("broker_ticket") or "")
+                        already_logged = any(
+                            h.get("status") == "CANCELLED"
+                            and (
+                                h.get("order_id") == order["order_id"]
+                                or (bt_chk and str(h.get("broker_ticket") or "") == bt_chk)
+                            )
+                            for h in self.order_history[-20:]
+                        )
+                        if not already_logged:
+                            self.order_history.append(dict(order))
                         last_event = {
                             "type": "ORDER_CANCELLED",
                             "order_id": order["order_id"],
@@ -1018,17 +1496,56 @@ class OrderLifecycleManager:
 
             # ---------------- Case 2: FILLED ACTIVE TRADE ----------------
             elif order["status"] == "FILLED":
+                # In live MT5 bridge mode, NEVER virtually ratchet/harvest/close an un-ticketed order before MT5 confirms fill!
+                if (mt5_open_positions is not None or order.get("ea_dispatch_status")) and not self._has_valid_broker_ticket(order):
+                    remaining_orders.append(order)
+                    continue
+
                 filled_p = float(order.get("filled_price") or entry)
                 delta = (current_price - filled_p) if side == "BUY" else (filled_p - current_price)
-                flt_usd = round(delta * lot * order_contract, 2)
+                spread_pts_cfg = float((config or {}).get("broker_spread_points") or 56.0)
+                pt_sz = float(order.get("point_size") or (0.00001 if is_forex else 0.01))
+                est_spread_usd = spread_pts_cfg * pt_sz
+
+                has_fresh_mt5_pnl = (
+                    order.get("mt5_real_pnl_usd") is not None
+                    and (wall_ts - int(order.get("mt5_real_pnl_ts") or 0)) <= 15
+                )
+                if has_fresh_mt5_pnl:
+                    real_pnl_usd = round(float(order["mt5_real_pnl_usd"]), 2)
+                    effective_move = real_pnl_usd / max(0.0001, lot * order_contract)
+                else:
+                    est_net_delta = (delta - est_spread_usd) if side == "SELL" else delta
+                    real_pnl_usd = round(est_net_delta * lot * order_contract, 2)
+                    effective_move = est_net_delta
+
+                flt_usd = real_pnl_usd
                 flt_r = round(flt_usd / risk_usd, 2)
+
+                init_tp_val = float(order.get("initial_target_mt5") or target)
+                init_tp_dist = float(order.get("initial_tp_dist") or abs(init_tp_val - filled_p) or 1.50)
+                init_sl_val = float(order.get("initial_stop_mt5") or stop)
+                init_sl_dist = float(order.get("initial_sl_dist") or abs(filled_p - init_sl_val) or 2.50)
+                tp_progress = round(effective_move / max(0.0001, init_tp_dist), 3)
+
+                # Live effective exit price (Bid for BUY, Ask for SELL — exact match with MT5 stop rules)
+                eff_exit_px = (filled_p + effective_move) if side == "BUY" else (filled_p - effective_move)
+                min_stop_buf = 0.00025 if is_forex else (25.0 if is_btc else 0.15)
+                min_tp_buf = 0.00015 if is_forex else (15.0 if is_btc else 0.20)
+                eps_px = 0.00005 if is_forex else 0.05
 
                 order["floating_pnl_usd"] = flt_usd
                 order["floating_pnl_r"] = flt_r
+                order["tp_progress"] = tp_progress
                 order["highest_pnl_r"] = max(float(order.get("highest_pnl_r") or flt_r), flt_r)
+                order["highest_pnl_usd"] = max(float(order.get("highest_pnl_usd") or flt_usd), flt_usd)
+                order["highest_tp_progress"] = max(float(order.get("highest_tp_progress") or tp_progress), tp_progress)
                 order["lowest_pnl_r"] = min(float(order.get("lowest_pnl_r") or flt_r), flt_r)
 
-                # 0. Fast Dynamic Breakeven for Scalping / Micro-Scalp / Rapid Fire
+                highest_r = float(order["highest_pnl_r"])
+                highest_usd = float(order["highest_pnl_usd"])
+                highest_tp_prog = float(order["highest_tp_progress"])
+
                 is_smc_order = str(order.get("strategy_mode") or "").upper() == "SMC_SWING"
                 is_rapid = (
                     not is_smc_order and (
@@ -1040,13 +1557,16 @@ class OrderLifecycleManager:
                 is_scalp_order = str(order.get("trading_style") or "").lower() in ("scalping", "micro_scalp")
                 is_robot_order = bool(order.get("is_robot_scalper")) or str(order.get("trading_style") or "").lower() == "robot_scalper"
 
-                # Contextual sideway check
+                # Contextual market analysis
                 ctx_st = (market_context.get("structure") or {}) if market_context else {}
                 ctx_trend = ctx_st.get("trend") or {}
                 ctx_regime = str(ctx_trend.get("regime") or "").upper()
                 ctx_bias = str(ctx_trend.get("bias") or ctx_st.get("current_bias") or "").upper()
                 ctx_vf = ctx_st.get("volume_flow") or {}
                 ctx_rng_ratio = ctx_vf.get("range_expansion_ratio")
+                rvol_now = float(ctx_vf.get("rvol") or 1.0)
+                vdelta_now = float(ctx_vf.get("volume_delta_pct") or 0.0)
+                delta_opposing = (side == "BUY" and vdelta_now <= -15.0) or (side == "SELL" and vdelta_now >= 15.0)
                 is_ctx_sideway = bool(
                     "RANGING" in ctx_regime
                     or "SIDEWAY" in ctx_regime
@@ -1061,58 +1581,409 @@ class OrderLifecycleManager:
                 filled_ts = int(order.get("filled_ts") or order.get("registered_ts") or order.get("created_ts") or now_ts)
                 holding_seconds = max(0, now_ts - filled_ts)
 
-                if is_rapid:
-                    # Only lock BE after genuine profit well beyond broker spread!
-                    be_thresh = 0.55 if order_sideway else 0.65
-                elif is_robot_order:
-                    be_thresh = 0.60
-                elif is_scalp_order:
-                    be_thresh = 0.60
-                else:
-                    be_thresh = 0.70
+                # Helper: fresh opposing candlestick pattern formed strictly AFTER filled_ts (UTC+2 normalized!)
+                cb_ctx = ctx_st.get("candle_behavior") or {}
+                opp_bias = "BEARISH" if side == "BUY" else "BULLISH"
+                fresh_opp_candle = next(
+                    (
+                        cp for cp in reversed(cb_ctx.get("recent_patterns") or [])
+                        if self._normalize_bar_ts(cp.get("t"), wall_ts) > filled_ts
+                        and str(cp.get("bias") or "").upper() == opp_bias
+                    ),
+                    None,
+                )
 
-                # Require >= 30s hold + genuine profit beyond spread (flt_usd >= $0.75) before moving SL to BE
-                if (
-                    (is_scalp_order or is_robot_order or is_rapid)
-                    and holding_seconds >= 30
-                    and flt_r >= be_thresh
-                    and flt_usd >= 0.75
-                    and not order.get("sl_moved_breakeven")
-                ):
-                    order["sl_moved_breakeven"] = True
-                    order["stop_mt5"] = be_sl
-                    order["management_note_th"] = (
-                        f"🦀 ไซด์เวย์เก็บเร็ว: กำไรแตะ +{flt_r:.2f}R ดัน SL บังทุน ({be_sl}) ป้องกันการถูกลากทันที"
-                        if (is_rapid and order_sideway)
-                        else (
-                            f"🤖 หุ่นยนต์เก็บสั้น: กำไรแตะ +{flt_r:.2f}R ดัน SL บังทุน ({be_sl}) ล็อคความปลอดภัยทันที"
-                            if is_robot_order
-                            else f"⚡ สเกลป์เร็ว: กำไรถึง +{flt_r:.2f}R ดัน SL บังทุน ({be_sl}) ล็อคความปลอดภัยทันที"
+                # Helper: live bar rejection wick ratio against our position
+                bar_rng = max(0.0, bar_hi - bar_lo)
+                min_bar_rng = 0.0004 if is_forex else (25.0 if is_btc else 0.40)
+                opp_wick_ratio = 0.0
+                if bar_rng >= min_bar_rng:
+                    if side == "BUY":
+                        upper_wick = bar_hi - max(current_price, bar_lo + (bar_rng * 0.40))
+                        opp_wick_ratio = max(0.0, upper_wick / bar_rng)
+                    else:
+                        lower_wick = min(current_price, bar_hi - (bar_rng * 0.40)) - bar_lo
+                        opp_wick_ratio = max(0.0, lower_wick / bar_rng)
+
+                # =====================================================================
+                # 0.1 Dual-Personality TP-Progress Ratchet SL (Runs for BOTH live MT5 and paper orders!)
+                # - SMC_SWING / PROMOTED_RUNNER: Breathing room to ride $15-$30+ big swing moves!
+                # - RAPID_FIRE / Scalper: Fast Small-Account Ratchet SL with Spread-Safe BE+!
+                # =====================================================================
+                self._recompute_order_anchors(order, spread_usd=est_spread_usd)
+                be_sl = float(order.get("breakeven_sl_mt5") or be_sl)
+                be_lock_dist = float(order.get("be_lock_usd_dist") or (0.00025 if is_forex else (35.0 if is_btc else (0.50 if is_smc_order else 0.35))))
+                is_swing_runner = bool(
+                    (is_smc_order and str(order.get("purpose", "")).upper() != "SCALP_HARVEST")
+                    or order.get("is_promoted_runner")
+                    or str(order.get("strategy_mode") or "").upper() == "PROMOTED_RUNNER"
+                )
+
+                cur_sl_ref = float(order.get("desired_stop_mt5") or order.get("stop_mt5") or stop)
+                cur_ratchet = int(order.get("ratchet_stage") or 0)
+                be_thresh = 0.55 if (is_rapid and order_sideway) else (0.60 if (is_rapid or is_scalp_order or is_robot_order) else 0.70)
+                min_be_trigger_usd = round((be_lock_dist + min_stop_buf + 0.10) * lot * order_contract, 2) if not is_forex else 0.90
+                min_be_trigger_usd = max(0.85, min_be_trigger_usd)
+
+                cand_stage = -1
+                cand_sl = 0.0
+                cand_label = ""
+
+                # Track peak favorable price reached during order lifetime
+                if side == "BUY":
+                    order["highest_price_reached"] = max(float(order.get("highest_price_reached") or current_price), current_price, bar_hi)
+                    peak_price = float(order["highest_price_reached"])
+                else:
+                    order["lowest_price_reached"] = min(float(order.get("lowest_price_reached") or current_price), current_price, bar_lo)
+                    peak_price = float(order["lowest_price_reached"])
+
+                atr_now = float((market_context or {}).get("structure", {}).get("atr14") or 1.50)
+
+                if is_swing_runner:
+                    # =========================================================================
+                    # 🏛️ SMC Swing: Wide-Chamber Breakeven & TP-Reaching Ratchet
+                    # =========================================================================
+                    # Breakeven & Trailing are designed to give trades ample breathing room to reach full TP!
+                    # Stage 0 (Half Risk): At 35% TP (or +$1.40 USD), reduce risk by 50% while leaving wide room above entry.
+                    # Stage 1 (Spread-Safe BE+): Only at >= 55% TP progress (or +$2.50 USD), move SL to BE+ (entry + $0.35-$0.50).
+                    # Stage 2 (Lock Profit 1): At >= 72% TP progress (or +$4.00 USD), lock 35% of TP distance.
+                    # Stage 3 (Near-TP Wide Trail): At >= 85% TP progress (or +$6.00 USD), trail with wide buffer ($1.80 - $3.00).
+                    be_lock_usd = round(be_lock_dist * lot * order_contract, 2)
+
+                    if is_forex:
+                        smc_trail_buffer = round(max(0.0012, 0.85 * atr_now), 5)
+                        smc_be_triggered = (tp_progress >= 0.55 or flt_usd >= 2.00 or highest_usd >= 2.20)
+                        smc_half_risk_triggered = (tp_progress >= 0.35 or highest_usd >= 1.20)
+                        smc_lock_p1_triggered = (tp_progress >= 0.72 or highest_usd >= 3.50)
+                        smc_trailing_active = (tp_progress >= 0.85 or highest_usd >= 5.00)
+                    elif is_btc:
+                        smc_trail_buffer = round(max(80.0, 0.85 * atr_now), 2)
+                        smc_be_triggered = (tp_progress >= 0.55 or flt_usd >= 45.0 or highest_usd >= 50.0)
+                        smc_half_risk_triggered = (tp_progress >= 0.35 or highest_usd >= 25.0)
+                        smc_lock_p1_triggered = (tp_progress >= 0.72 or highest_usd >= 75.0)
+                        smc_trailing_active = (tp_progress >= 0.85 or highest_usd >= 100.0)
+                    else:
+                        # Gold: Generous buffer of $1.80 - $3.00 USD (0.85x ATR14)
+                        smc_trail_buffer = round(max(1.80, min(3.00, 0.85 * atr_now)), 2)
+                        smc_be_triggered = (tp_progress >= 0.55 or (highest_usd >= 2.50 and flt_usd >= 2.00))
+                        smc_half_risk_triggered = (tp_progress >= 0.35 or highest_usd >= 1.40)
+                        smc_lock_p1_triggered = (tp_progress >= 0.72 or highest_usd >= 4.00)
+                        smc_trailing_active = (tp_progress >= 0.85 or highest_usd >= 6.00)
+
+                    if smc_trailing_active:
+                        cand_stage = 3
+                        if side == "BUY":
+                            raw_trail = round(peak_price - smc_trail_buffer, pip_digits)
+                            min_p2 = round(filled_p + (0.35 * init_tp_dist), pip_digits)
+                            cand_sl = max(be_sl, min_p2, raw_trail)
+                        else:
+                            raw_trail = round(peak_price + smc_trail_buffer, pip_digits)
+                            min_p2 = round(filled_p - (0.35 * init_tp_dist), pip_digits)
+                            cand_sl = min(be_sl, min_p2, raw_trail)
+                        locked_d = abs(cand_sl - filled_p)
+                        locked_profit_est = round(locked_d * lot * order_contract, 2)
+                        room_usd = round(highest_usd - locked_profit_est, 2)
+                        cand_label = (
+                            f"👑 SMC Wide Trailing (จ่อ TP): ดึง SL ตามจุดกำไรสูงสุด (${peak_price:.2f}) → SL {cand_sl:.2f} "
+                            f"(ล็อกกำไร +${locked_profit_est:.2f} • Buffer กว้าง ${smc_trail_buffer:.2f} • เว้นระยะ ${room_usd:.2f} สู่เป้าหมายเต็ม 100%)"
                         )
-                    )
-                    last_event = {
-                        "type": "BREAKEVEN_LOCKED",
-                        "order_id": order["order_id"],
-                        "side": side,
-                        "be_sl": be_sl,
-                        "broker_ticket": order.get("broker_ticket"),
-                        "order": dict(order),
-                        "message": (
-                            f"🦀 ไซด์เวย์เก็บเร็ว: กำไรแตะ +{flt_r:.2f}R ดัน SL บังทุน ({be_sl})"
-                            if (is_rapid and order_sideway)
-                            else (
-                                f"🤖 หุ่นยนต์เก็บสั้น: กำไรแตะ +{flt_r:.2f}R ดัน SL บังทุน ({be_sl})"
-                                if is_robot_order
-                                else f"⚡ สเกลป์เร็ว: กำไรแตะ +{flt_r:.2f}R ดัน SL บังทุน ({be_sl})"
-                            )
-                        ),
-                    }
+                    elif smc_lock_p1_triggered and cur_ratchet < 3:
+                        cand_stage = 2
+                        lock_dist = round(0.35 * init_tp_dist, pip_digits)
+                        cand_sl = round(filled_p + lock_dist, pip_digits) if side == "BUY" else round(filled_p - lock_dist, pip_digits)
+                        locked_profit_est = round(lock_dist * lot * order_contract, 2)
+                        rem_dist = round(abs(init_tp_val - cand_sl), pip_digits)
+                        cand_label = (
+                            f"🔒 SMC ล็อกกำไรขั้นที่ 1 (35% TP): วิ่งถึง +${highest_usd:.2f} ({highest_tp_prog*100:.0f}% TP) "
+                            f"ล็อก SL ที่ {cand_sl:.2f} (+${locked_profit_est:.2f}) เว้นระยะ ${rem_dist:.2f} ให้ราคาพุ่งชน TP เต็มแผน"
+                        )
+                    elif smc_be_triggered and cur_ratchet < 2:
+                        cand_stage = 1
+                        cand_sl = be_sl
+                        cand_label = (
+                            f"🛡️ SMC กันหน้าทุน (BE+): วิ่งเกินครึ่งทางแล้ว +${highest_usd:.2f} ({highest_tp_prog*100:.0f}% TP) "
+                            f"ขยับ SL บังทุน +${be_lock_dist:.2f} ({cand_sl:.2f}) ตัดความเสี่ยง 100% ปล่อยรันต่อสู่ TP"
+                        )
+                    elif smc_half_risk_triggered and cur_ratchet < 1:
+                        cand_stage = 0
+                        half_d = 0.50 * init_sl_dist
+                        cand_sl = round(filled_p - half_d, pip_digits) if side == "BUY" else round(filled_p + half_d, pip_digits)
+                        cand_label = (
+                            f"🛡️ SMC ลดเสี่ยงครึ่งหนึ่ง (35% TP): กำไรแตะ +${highest_usd:.2f} "
+                            f"บีบ SL เข้ามาเหลือ ${half_d:.2f} ({cand_sl:.2f}) ยังคงพื้นที่หายใจเต็มที่ให้ราคาไต่สู่เป้าหมาย"
+                        )
+                    else:
+                        cand_stage = -1
+                        target_lock_usd = None
+                else:
+                    # =========================================================================
+                    # ⚡ Rapid Fire: Wide-Chamber Breakeven & TP-Reaching Ratchet
+                    # =========================================================================
+                    # Give Rapid Scalp breathing room to hit its full TP instead of choking on tiny spread fluctuations!
+                    if is_forex:
+                        rapid_trail_buffer = round(max(0.0008, 0.65 * atr_now), 5)
+                        rapid_trailing_active = (tp_progress >= 0.80 or highest_usd >= 1.50)
+                        rapid_lock_p1_triggered = (tp_progress >= 0.68 or highest_usd >= 1.20)
+                        rapid_be_triggered = (tp_progress >= 0.50 or (flt_usd >= 0.85 and highest_usd >= 0.95))
+                        rapid_half_risk_triggered = (tp_progress >= 0.35 or highest_usd >= 0.60)
+                    elif is_btc:
+                        rapid_trail_buffer = round(max(50.0, 0.65 * atr_now), 2)
+                        rapid_trailing_active = (tp_progress >= 0.80 or highest_usd >= 45.0)
+                        rapid_lock_p1_triggered = (tp_progress >= 0.68 or highest_usd >= 35.0)
+                        rapid_be_triggered = (tp_progress >= 0.50 or (flt_usd >= 25.0 and highest_usd >= 28.0))
+                        rapid_half_risk_triggered = (tp_progress >= 0.35 or highest_usd >= 18.0)
+                    else:
+                        # Gold: Trailing buffer is at least $1.20 - $1.80 USD (0.65x ATR14) - never choke at spread!
+                        rapid_trail_buffer = round(max(1.20, min(1.80, 0.65 * atr_now)), 2)
+                        rapid_trailing_active = (tp_progress >= 0.80 or highest_usd >= 2.60)
+                        rapid_lock_p1_triggered = (tp_progress >= 0.68 or highest_usd >= 2.00)
+                        rapid_be_triggered = (tp_progress >= 0.50 or (flt_usd >= 1.35 and highest_usd >= 1.50))
+                        rapid_half_risk_triggered = (tp_progress >= 0.25 or highest_usd >= 0.50)
+
+                    if rapid_trailing_active:
+                        cand_stage = 3
+                        if side == "BUY":
+                            raw_trail = round(peak_price - rapid_trail_buffer, pip_digits)
+                            min_p2 = round(filled_p + (0.35 * init_tp_dist), pip_digits)
+                            cand_sl = max(be_sl, min_p2, raw_trail)
+                        else:
+                            raw_trail = round(peak_price + rapid_trail_buffer, pip_digits)
+                            min_p2 = round(filled_p - (0.35 * init_tp_dist), pip_digits)
+                            cand_sl = min(be_sl, min_p2, raw_trail)
+                        locked_d = abs(cand_sl - filled_p)
+                        locked_profit_est = round(locked_d * lot * order_contract, 2)
+                        room_usd = round(highest_usd - locked_profit_est, 2)
+                        cand_label = (
+                            f"📈 Rapid Wide Trailing: ดึง SL ตามราคาพีค (${peak_price:.2f}) → SL {cand_sl:.2f} "
+                            f"(ล็อกกำไร +${locked_profit_est:.2f} • Buffer กว้าง ${rapid_trail_buffer:.2f} • เว้นระยะ ${room_usd:.2f})"
+                        )
+                    elif rapid_lock_p1_triggered and cur_ratchet < 3:
+                        cand_stage = 2
+                        lock_dist = round(0.35 * init_tp_dist, pip_digits)
+                        cand_sl = round(filled_p + lock_dist, pip_digits) if side == "BUY" else round(filled_p - lock_dist, pip_digits)
+                        locked_profit_est = round(lock_dist * lot * order_contract, 2)
+                        rem_dist = round(abs(init_tp_val - cand_sl), pip_digits)
+                        cand_label = (
+                            f"🔒 Rapid ล็อกกำไรขั้นที่ 1 (35% TP): วิ่งถึง +${highest_usd:.2f} ({highest_tp_prog*100:.0f}% TP) "
+                            f"ล็อก SL ที่ {cand_sl:.2f} (+${locked_profit_est:.2f}) เว้นระยะ ${rem_dist:.2f} ให้ราคาพุ่งชน TP"
+                        )
+                    elif rapid_be_triggered and cur_ratchet < 2:
+                        cand_stage = 1
+                        cand_sl = be_sl
+                        cand_label = (
+                            f"🛡️ Rapid กันหน้าทุน (BE+): วิ่งเกินครึ่งทาง +${highest_usd:.2f} ({highest_tp_prog*100:.0f}% TP) "
+                            f"ขยับ SL ล็อกหน้าทุน +${be_lock_dist:.2f} ({cand_sl:.2f}) ไร้ความเสี่ยงเด็ดขาด!"
+                        )
+                    elif rapid_half_risk_triggered and cur_ratchet < 1:
+                        cand_stage = 0
+                        half_d = 0.50 * init_sl_dist
+                        cand_sl = round(filled_p - half_d, pip_digits) if side == "BUY" else round(filled_p + half_d, pip_digits)
+                        cand_label = (
+                            f"🛡️ Rapid ลดเสี่ยง 50%: กำไรแตะ +${highest_usd:.2f} "
+                            f"บีบ SL เข้ามาเหลือ ${half_d:.2f} ({cand_sl:.2f}) เว้นพื้นที่หายใจให้ราคาไต่สู่ TP"
+                        )
+                    else:
+                        cand_stage = -1
+
+                if cand_stage >= 0 and cand_sl > 0.0:
+                    # Clamp to broker min stop distance from live effective exit price
+                    if side == "BUY":
+                        max_safe_sl = round(eff_exit_px - min_stop_buf, pip_digits)
+                        if cand_sl > max_safe_sl:
+                            cand_sl = max_safe_sl
+                        improves_sl = cand_sl > (cur_sl_ref + eps_px)
+                        clears_be_spread = (cand_sl - filled_p) >= (be_lock_dist - eps_px)
+                    else:
+                        min_safe_sl = round(eff_exit_px + min_stop_buf, pip_digits)
+                        if cand_sl < min_safe_sl:
+                            cand_sl = min_safe_sl
+                        improves_sl = (cur_sl_ref <= 0.0) or (cand_sl < (cur_sl_ref - eps_px))
+                        clears_be_spread = (filled_p - cand_sl) >= (be_lock_dist - eps_px)
+
+                    # For BE+ & Profit Lock stages, NEVER settle for an SL that fails to clear spread+slippage!
+                    be_stage_min = 1
+                    if cand_stage >= be_stage_min and not clears_be_spread:
+                        improves_sl = False
+
+                    if improves_sl:
+                        order["ratchet_stage"] = cand_stage
+                        order["desired_stop_mt5"] = cand_sl
+                        order["stop_mt5"] = cand_sl
+                        if cand_stage >= be_stage_min:
+                            order["sl_moved_breakeven"] = True
+                        if cand_stage >= (2 if is_swing_runner else 3):
+                            order["tp1_hit"] = True
+                            order["locked_r"] = round(abs(cand_sl - filled_p) / max(0.01, init_sl_dist), 2)
+                        order["management_note_th"] = cand_label
+                        last_event = {
+                            "type": "BREAKEVEN_LOCKED" if cand_stage == be_stage_min else "TRAILING_STOP_UPDATED",
+                            "order_id": order["order_id"],
+                            "side": side,
+                            "be_sl": cand_sl,
+                            "new_sl": cand_sl,
+                            "step_index": cand_stage,
+                            "broker_ticket": order.get("broker_ticket"),
+                            "order": dict(order),
+                            "message": cand_label,
+                        }
+
+                # =====================================================================
+                # 0.2 Step Trailing Stop for Larger Targets / SMC Swing (Runs BEFORE live MT5 continue!)
+                # =====================================================================
+                step_trailing_cfg = (config or {}).get("step_trailing") or {}
+                if step_trailing_cfg.get("enabled", True) and highest_r >= 1.20:
+                    trail_steps = step_trailing_cfg.get("steps") or [
+                        {"trigger_r": 1.4, "lock_r": 0.60},
+                        {"trigger_r": 1.8, "lock_r": 1.00},
+                        {"trigger_r": 2.2, "lock_r": 1.40},
+                    ]
+                    cur_step_idx = int(order.get("trailing_step_index") or 0)
+                    for idx_step, step in enumerate(trail_steps, 1):
+                        trig_r = float(step.get("trigger_r", 999.0))
+                        lck_r = float(step.get("lock_r", 0.0))
+                        if highest_r >= trig_r and idx_step > cur_step_idx:
+                            tsl = round(filled_p + (lck_r * init_sl_dist), pip_digits) if side == "BUY" else round(filled_p - (lck_r * init_sl_dist), pip_digits)
+                            if side == "BUY":
+                                tsl = min(tsl, round(eff_exit_px - min_stop_buf, pip_digits))
+                            else:
+                                tsl = max(tsl, round(eff_exit_px + min_stop_buf, pip_digits))
+                            cur_sl_now = float(order.get("desired_stop_mt5") or order.get("stop_mt5") or 0.0)
+                            imp = (tsl > cur_sl_now + eps_px) if side == "BUY" else (cur_sl_now <= 0.0 or tsl < cur_sl_now - eps_px)
+                            if imp:
+                                order["trailing_step_index"] = idx_step
+                                order["desired_stop_mt5"] = tsl
+                                order["stop_mt5"] = tsl
+                                order["sl_moved_breakeven"] = True
+                                order["locked_r"] = lck_r
+                                order["management_note_th"] = f"🔒 Step Trailing #{idx_step}: ล็อกกำไรที่ +{lck_r:.2f}R (SL → {tsl})"
+                                last_event = {
+                                    "type": "TRAILING_STOP_UPDATED",
+                                    "order_id": order["order_id"],
+                                    "side": side,
+                                    "new_sl": tsl,
+                                    "locked_r": lck_r,
+                                    "step_index": idx_step,
+                                    "broker_ticket": order.get("broker_ticket"),
+                                    "order": dict(order),
+                                    "message": order["management_note_th"],
+                                }
+
+                # =====================================================================
+                # 0.3 Dynamic TP Compression (ขยับ TP เข้ามาใกล้ขึ้นอัตโนมัติเมื่อหมดแรง/เจอแนวขวาง/จ่อ TP)
+                # =====================================================================
+                cur_tp_ref = float(order.get("desired_target_mt5") or order.get("target_mt5") or target)
+                cur_tp_comp_stage = int(order.get("tp_compression_stage") or 0)
+                min_tp_profit_dist = (
+                    max(0.0006, est_spread_usd + 0.0003) if is_forex
+                    else (max(60.0, est_spread_usd + 30.0) if is_btc else max(0.75, est_spread_usd + 0.35))
+                )
+                cand_tp = 0.0
+                cand_tp_stage = cur_tp_comp_stage
+                cand_tp_reason = ""
+
+                # 3A. Time + Momentum Fade Pull-In (SMC Swing gets 20+ min breathing room to reach $20-$30 targets!)
+                momentum_fading = (
+                    (rvol_now < 0.85)
+                    or delta_opposing
+                    or order_sideway
+                    or (highest_usd > 0.35 and flt_usd < highest_usd * 0.85)
+                )
+                if is_swing_runner:
+                    # Only gently tighten SMC Swing TP after >= 20 min AND already >= 65% of big target
+                    if holding_seconds >= 1200 and highest_tp_prog >= 0.65 and momentum_fading and cur_tp_comp_stage < 1:
+                        comp_d = max(min_tp_profit_dist, 0.82 * init_tp_dist)
+                        cand_tp = round(filled_p + comp_d, pip_digits) if side == "BUY" else round(filled_p - comp_d, pip_digits)
+                        cand_tp_stage = 1
+                        cand_tp_reason = f"🎯 SMC Swing หด TP รับกำไรใหญ่ (82% เป้า → {cand_tp}) หลังถือ {holding_seconds//60} นาที"
+                    # Near-Miss Magnet for SMC Swing (>= 88% of big TP stalling >= 60s)
+                    if tp_progress >= 0.88 or highest_tp_prog >= 0.90:
+                        if not order.get("near_tp_since_ts"):
+                            order["near_tp_since_ts"] = now_ts
+                        elif (now_ts - int(order["near_tp_since_ts"])) >= 60 and cur_tp_comp_stage < 3:
+                            mag_d = max(min_tp_profit_dist, 0.92 * init_tp_dist)
+                            mag_tp = round(filled_p + mag_d, pip_digits) if side == "BUY" else round(filled_p - mag_d, pip_digits)
+                            cand_tp = mag_tp
+                            cand_tp_stage = 3
+                            cand_tp_reason = f"🧲 SMC Near-Miss Magnet: จ่อเป้าใหญ่ >88% นาน 60s ดึง TP เข้ามารับปิดที่ {cand_tp}"
+                else:
+                    fade_t1 = 90
+                    fade_t2 = 180
+                    if holding_seconds >= fade_t2 and highest_tp_prog >= 0.30 and momentum_fading and cur_tp_comp_stage < 2:
+                        comp_d = max(min_tp_profit_dist, 0.60 * init_tp_dist)
+                        cand_tp = round(filled_p + comp_d, pip_digits) if side == "BUY" else round(filled_p - comp_d, pip_digits)
+                        cand_tp_stage = 2
+                        cand_tp_reason = f"🎯 หด TP เข้ามาใกล้ (60% เป้า → {cand_tp}) หลังถือ {holding_seconds}s และแรงส่งแผ่ว"
+                    elif holding_seconds >= fade_t1 and highest_tp_prog >= 0.30 and momentum_fading and cur_tp_comp_stage < 1:
+                        comp_d = max(min_tp_profit_dist, 0.75 * init_tp_dist)
+                        cand_tp = round(filled_p + comp_d, pip_digits) if side == "BUY" else round(filled_p - comp_d, pip_digits)
+                        cand_tp_stage = 1
+                        cand_tp_reason = f"🎯 หด TP เข้ามาใกล้ (75% เป้า → {cand_tp}) หลังถือ {holding_seconds}s และแรงส่งเริ่มชะลอ"
+
+                    # 3B. Opposing Rejection Wick / Fresh Opposing Candle Wall Pull-In (Rapid/Scalp only)
+                    if (tp_progress >= 0.30 or flt_usd >= 0.45) and (fresh_opp_candle or opp_wick_ratio >= 0.50):
+                        wall_d = max(min_tp_profit_dist, 0.70 * init_tp_dist)
+                        wall_tp = round(filled_p + wall_d, pip_digits) if side == "BUY" else round(filled_p - wall_d, pip_digits)
+                        mtf_sr_ctx = order.get("mtf_sr_context") or {}
+                        opp_zone = mtf_sr_ctx.get("nearest_resistance") if side == "BUY" else mtf_sr_ctx.get("nearest_support")
+                        if opp_zone and float(opp_zone.get("mid") or 0.0) > 0.0:
+                            z_mid = float(opp_zone["mid"])
+                            pad = 0.00015 if is_forex else (15.0 if is_btc else 0.15)
+                            z_tp = round(z_mid - pad, pip_digits) if side == "BUY" else round(z_mid + pad + est_spread_usd, pip_digits)
+                            if side == "BUY" and (z_tp - filled_p) >= min_tp_profit_dist:
+                                wall_tp = min(wall_tp, z_tp)
+                            elif side == "SELL" and (filled_p - z_tp) >= min_tp_profit_dist:
+                                wall_tp = max(wall_tp, z_tp)
+                        if cand_tp <= 0.0 or (side == "BUY" and wall_tp < cand_tp) or (side == "SELL" and wall_tp > cand_tp):
+                            cand_tp = wall_tp
+                            cand_tp_stage = max(cand_tp_stage, 2)
+                            cand_tp_reason = f"🎯 ดึง TP เข้ามาก่อนแนวต้าน/ไส้ปฏิเสธใหม่ (TP → {cand_tp}) เพื่อรีบเก็บกำไร"
+
+                    # 3C. Near-Miss Magnet (>= 78% of TP stalling for >= 12s)
+                    if tp_progress >= 0.78 or highest_tp_prog >= 0.80:
+                        if not order.get("near_tp_since_ts"):
+                            order["near_tp_since_ts"] = now_ts
+                        elif (now_ts - int(order["near_tp_since_ts"])) >= 12 and cur_tp_comp_stage < 3:
+                            mag_d = max(min_tp_profit_dist, 0.85 * init_tp_dist)
+                            mag_tp = round(filled_p + mag_d, pip_digits) if side == "BUY" else round(filled_p - mag_d, pip_digits)
+                            if cand_tp <= 0.0 or (side == "BUY" and mag_tp < cand_tp) or (side == "SELL" and mag_tp > cand_tp):
+                                cand_tp = mag_tp
+                                cand_tp_stage = 3
+                                cand_tp_reason = f"🧲 Near-Miss Magnet: ราคาจ่อ TP เกิน 80% แล้วชะลอตัว ดึง TP เข้ามารับปิดที่ {cand_tp}"
+
+                if cand_tp > 0.0:
+                    # Ensure cand_tp is still safely ahead of live exit price and strictly closer than current TP
+                    min_tighten = 0.0001 if is_forex else (10.0 if is_btc else 0.10)
+                    if side == "BUY":
+                        cand_tp = max(cand_tp, round(eff_exit_px + min_tp_buf, pip_digits))
+                        valid_tighten = (
+                            (cand_tp - filled_p) >= min_tp_profit_dist
+                            and cand_tp < (cur_tp_ref - min_tighten)
+                        )
+                    else:
+                        cand_tp = min(cand_tp, round(eff_exit_px - min_tp_buf, pip_digits))
+                        valid_tighten = (
+                            (filled_p - cand_tp) >= min_tp_profit_dist
+                            and cand_tp > (cur_tp_ref + min_tighten)
+                        )
+                    if valid_tighten:
+                        order["tp_compression_stage"] = cand_tp_stage
+                        order["desired_target_mt5"] = cand_tp
+                        order["target_mt5"] = cand_tp
+                        order["management_note_th"] = cand_tp_reason
+                        last_event = {
+                            "type": "TP_COMPRESSED",
+                            "order_id": order["order_id"],
+                            "side": side,
+                            "new_tp": cand_tp,
+                            "new_sl": float(order.get("desired_stop_mt5") or order.get("stop_mt5") or 0.0),
+                            "broker_ticket": order.get("broker_ticket"),
+                            "order": dict(order),
+                            "message": cand_tp_reason,
+                        }
 
                 # 0.4 Sideway Stagnation Drag Guard for Rapid Fire:
                 # In sideway/consolidation, if position sits for >= 180s (3 min) and is floating negative (<= -0.20R),
                 # cut the position immediately so it NEVER gets dragged!
-                filled_ts = int(order.get("filled_ts") or order.get("registered_ts") or now_ts)
-                holding_seconds = max(0, now_ts - filled_ts)
                 if is_rapid and order_sideway and holding_seconds >= 180 and flt_r <= -0.20:
                     order["status"] = "CLOSED_SIDEWAY_STAGNATION_GUARD"
                     order["closed_ts"] = now_ts
@@ -1126,6 +1997,12 @@ class OrderLifecycleManager:
                         f"และเริ่มติดลบ ({flt_r:+.2f}R) ชิงตัดไม้ทันทีเพื่อป้องกันการถูกลาก"
                     )
                     self.order_history.append(dict(order))
+                    if order.get("broker_ticket"):
+                        self.queue_ea_action(
+                            "CLOSE_ORDER",
+                            {"ticket": int(order["broker_ticket"]), "symbol": order_sym},
+                            signal_id=f"{order['order_id']}-STAG-CLOSE",
+                        )
                     last_event = {
                         "type": "TRADE_CLOSED_SIDEWAY_STAGNATION_GUARD",
                         "order_id": order["order_id"],
@@ -1139,8 +2016,6 @@ class OrderLifecycleManager:
                     continue
 
                 # 0.5 Time-Decay Auto-Exit for Scalping / Micro-Scalp (Stale Position Guard)
-                filled_ts = int(order.get("filled_ts") or order.get("registered_ts") or now_ts)
-                holding_seconds = max(0, now_ts - filled_ts)
                 ms_cfg = (config or {}).get("micro_scalp") or {}
                 max_hold_sec = float(ms_cfg.get("time_decay_seconds") or 720.0)
                 if is_scalp_order and holding_seconds >= max_hold_sec and -0.40 <= flt_r <= 0.40:
@@ -1156,6 +2031,12 @@ class OrderLifecycleManager:
                         f"เพื่อดึง Margin คืนและเปิดรับสัญญาณใหม่ ({flt_r:+.2f}R)"
                     )
                     self.order_history.append(dict(order))
+                    if order.get("broker_ticket"):
+                        self.queue_ea_action(
+                            "CLOSE_ORDER",
+                            {"ticket": int(order["broker_ticket"]), "symbol": order_sym},
+                            signal_id=f"{order['order_id']}-TDECAY-CLOSE",
+                        )
                     last_event = {
                         "type": "TRADE_CLOSED_TIME_DECAY",
                         "order_id": order["order_id"],
@@ -1168,16 +2049,18 @@ class OrderLifecycleManager:
                     }
                     continue
 
-                # 0.6 Dynamic Order State Morphing / Promotion (Rapid Scalp -> Promoted Runner)
+                # 0.6 Dynamic Order State Morphing / Promotion (DISABLED for small accounts < $250 so we never push TP away!)
                 strat_mode = str(order.get("strategy_mode") or "").upper()
                 is_morphable = (
-                    strat_mode == "RAPID_FIRE"
-                    or bool(order.get("is_rapid_fire"))
-                    or str(order.get("trading_style") or "").lower() in ("rapid_fire_test", "scalping", "micro_scalp")
+                    not is_small_account
+                    and (
+                        strat_mode == "RAPID_FIRE"
+                        or bool(order.get("is_rapid_fire"))
+                        or str(order.get("trading_style") or "").lower() in ("rapid_fire_test", "scalping", "micro_scalp")
+                    )
                 )
                 if is_morphable and not order.get("is_promoted_runner") and flt_r >= 0.70:
                     can_promote = True
-                    # In sideway/consolidation, do NOT morph into runner! Keep taking profit quickly!
                     if order_sideway:
                         can_promote = False
                     elif market_context:
@@ -1196,24 +2079,23 @@ class OrderLifecycleManager:
                         order["purpose_th"] = "👑 ไม้รันเทรนด์ (Promoted Runner)"
                         order["strategy_badge"] = "👑 Promoted Runner (เลื่อนขั้นถือยาว)"
 
-                        # Lock profit with SL at +0.40R
-                        init_sl_dist = float(order.get("initial_sl_dist") or abs(entry - stop) or 2.50)
-                        promoted_sl = round(entry + (0.40 * init_sl_dist), pip_digits) if side == "BUY" else round(entry - (0.40 * init_sl_dist), pip_digits)
-                        cur_sl = float(order.get("stop_mt5") or 0.0)
+                        promoted_sl = round(filled_p + (0.40 * init_sl_dist), pip_digits) if side == "BUY" else round(filled_p - (0.40 * init_sl_dist), pip_digits)
+                        cur_sl = float(order.get("desired_stop_mt5") or order.get("stop_mt5") or 0.0)
                         improves_sl = (promoted_sl > cur_sl) if side == "BUY" else (cur_sl <= 0.0 or promoted_sl < cur_sl)
                         if improves_sl:
+                            order["desired_stop_mt5"] = promoted_sl
                             order["stop_mt5"] = promoted_sl
                             order["sl_moved_breakeven"] = True
                             order["locked_r"] = 0.40
 
-                        # Expand TP to swing target (at least 3.5R to 5.0R)
-                        promoted_tp = round(entry + (3.5 * init_sl_dist), pip_digits) if side == "BUY" else round(entry - (3.5 * init_sl_dist), pip_digits)
+                        promoted_tp = round(filled_p + (3.5 * init_sl_dist), pip_digits) if side == "BUY" else round(filled_p - (3.5 * init_sl_dist), pip_digits)
                         if market_context:
                             st_ctx = market_context.get("structure") or {}
                             sw_tp = st_ctx.get("swing_target") or (st_ctx.get("trade_setup") or {}).get("target_mt5")
                             if sw_tp:
                                 promoted_tp = round(float(sw_tp), pip_digits)
 
+                        order["desired_target_mt5"] = promoted_tp
                         order["target_mt5"] = promoted_tp
                         order["management_note_th"] = (
                             f"👑 เลื่อนขั้นเป็นไม้รันเทรนด์ (Promoted Runner): ตลาดโมเมนตัมแรงขยายตัวตามเทรนด์ใหญ่ "
@@ -1231,94 +2113,114 @@ class OrderLifecycleManager:
                             "message": f"👑 เลื่อนขั้นออเดอร์ {side} เป็นไม้รันเทรนด์! ล็อกกำไร SL @ {order['stop_mt5']:.2f} ขยาย TP @ {promoted_tp:.2f}",
                         }
 
-                # 0.7 Early Profit Taking on Market Reversal (ชิงเก็บกำไรก่อนตลาดกลับตัวไปชน SL)
-                # STRICT GUARD: Require >= 60s hold + genuine net profit beyond spread (flt_usd >= $0.45)
-                # and ONLY react to NEW structure breaks formed AFTER filled_ts!
+                # =====================================================================
+                # 0.7 Dual-Personality Reversal Profit Harvest
+                # - SMC_SWING: NEVER closed by tiny $0.75-$1.50 M1 pullbacks! Only harvests on major >=40% TP / >=$8 peak reversal + >=5min hold!
+                # - RAPID_FIRE: Fast small-account reversal profit harvest (12s hold, $0.75/$1.20 peak giveback)
+                # =====================================================================
                 reversal_trigger = None
                 reversal_trigger_th = None
-                highest_r = float(order.get("highest_pnl_r") or flt_r)
-                is_winning = (
-                    holding_seconds >= 60
-                    and flt_usd >= 0.45
-                    and flt_r >= (0.25 if (is_rapid and order_sideway) else 0.35)
-                )
+                if is_swing_runner:
+                    # Let SMC Swing breathe and run to $20-$30+! Protected by BE+ & Ratchet SL.
+                    is_winning = (holding_seconds >= 300 and flt_usd >= 4.00 and (highest_tp_prog >= 0.40 or highest_usd >= 8.00))
+                else:
+                    # Give developing trades room to run towards TP! Minimum 60s and at least 65% of TP progress.
+                    min_rev_hold = 60 if (is_rapid or is_scalp_order or is_robot_order) else 120
+                    min_rev_usd = 1.20 if is_small_account else 1.80
+                    is_winning = (holding_seconds >= min_rev_hold and flt_usd >= min_rev_usd and highest_tp_prog >= 0.65)
 
-                if is_winning:
-                    # Trigger A: Profit Retracement / Giveback Sentinel
-                    if is_rapid and order_sideway and highest_r >= 0.45 and flt_r <= (highest_r * 0.65):
-                        reversal_trigger = "SIDEWAY_PEAK_GIVEBACK"
-                        reversal_trigger_th = f"ตลาดพักตัว/ไซด์เวย์ กำไรสูงสุดแตะ +{highest_r:.2f}R แต่เริ่มย่อตัวเหลือ +{flt_r:.2f}R ชิงเก็บกำไรทันทีก่อนตลาดกลับตัว"
-                    elif highest_r >= 0.65 and flt_r <= (highest_r * 0.55):
-                        reversal_trigger = "PEAK_PROFIT_GIVEBACK"
-                        reversal_trigger_th = f"กำไรสูงสุดเคยแตะ +{highest_r:.2f}R แต่เริ่มย่อตัวรุนแรงเหลือ +{flt_r:.2f}R (ย่อเสียกำไร >45%)"
+                if is_winning and is_swing_runner:
+                    # Major Swing Peak Giveback: peaked >= 40% TP (or >= $8) and gave back >= 40%
+                    if flt_usd <= (highest_usd * 0.60):
+                        reversal_trigger = "SWING_MAJOR_PEAK_HARVEST"
+                        reversal_trigger_th = (
+                            f"SMC Swing เคยบวกใหญ่ +${highest_usd:.2f} ({highest_tp_prog*100:.0f}% เป้า TP) "
+                            f"แต่ย่อคืน >40% เหลือ +${flt_usd:.2f} ชิงเก็บกำไรก้อนใหญ่ทันที"
+                        )
+                    elif market_context:
+                        for brk in (ctx_st.get("breaks") or []):
+                            brk_ts = self._normalize_bar_ts(brk.get("time") or brk.get("timestamp"), wall_ts)
+                            if brk_ts <= filled_ts:
+                                continue
+                            if brk.get("type") == "CHOCH":
+                                if (side == "BUY" and brk.get("direction") == "BEARISH") or (side == "SELL" and brk.get("direction") == "BULLISH"):
+                                    reversal_trigger = "SWING_OPPOSITE_CHOCH"
+                                    reversal_trigger_th = f"SMC Swing โครงสร้างกลับตัว CHoCH {brk.get('direction')} ขณะบวกใหญ่ +${flt_usd:.2f}"
+                                    break
+                elif is_winning:
+                    ema_opposing = (
+                        (side == "BUY" and ctx_bias == "BEARISH")
+                        or (side == "SELL" and ctx_bias == "BULLISH")
+                    )
+                    has_rev_confirmation = bool(
+                        fresh_opp_candle
+                        or opp_wick_ratio >= 0.55
+                        or delta_opposing
+                        or ema_opposing
+                    )
 
-                    # Trigger B: Rejection Candle against position in profit (Shooting Star / Hammer)
-                    bar_rng = (bar_hi - bar_lo)
-                    min_bar_rng = 0.0004 if ("EUR" in order_sym or "GBP" in order_sym) else 0.40
-                    wick_threshold = 0.55 if (is_rapid and order_sideway) else 0.60
-                    if not reversal_trigger and flt_r >= (0.30 if (is_rapid and order_sideway) else 0.40) and bar_rng >= min_bar_rng:
-                        if side == "BUY":
-                            upper_wick = bar_hi - max(current_price, bar_lo + (bar_rng * 0.40))
-                            if (upper_wick / bar_rng) >= wick_threshold and flt_r < highest_r:
-                                reversal_trigger = "BEARISH_REJECTION_WICK"
-                                reversal_trigger_th = f"เกิดแท่งเทียนทิ้งไส้บนปฏิเสธราคาชัดเจน ({upper_wick/bar_rng*100:.0f}% ของแท่ง) ชนแนวต้าน"
-                        elif side == "SELL":
-                            lower_wick = min(current_price, bar_hi - (bar_rng * 0.40)) - bar_lo
-                            if (lower_wick / bar_rng) >= wick_threshold and flt_r < highest_r:
-                                reversal_trigger = "BULLISH_REJECTION_WICK"
-                                reversal_trigger_th = f"เกิดแท่งเทียนทิ้งไส้ล่างปฏิเสธราคาชัดเจน ({lower_wick/bar_rng*100:.0f}% ของแท่ง) ชนแนวรับ"
+                    # Trigger A1: Near-TP Major Profit Giveback (peaked >= 75% TP or >= $3.00, gave back >= 35%)
+                    if (highest_tp_prog >= 0.75 or highest_usd >= 3.00) and flt_usd <= (highest_usd * 0.65) and flt_usd >= 1.50:
+                        reversal_trigger = "HIGH_PEAK_PROFIT_HARVEST"
+                        reversal_trigger_th = (
+                            f"กำไรจริงเคยแตะ +${highest_usd:.2f} ({highest_tp_prog*100:.0f}% เป้า TP) "
+                            f"แต่เริ่มย่อคืน >35% เหลือ +${flt_usd:.2f} ชิงเก็บกำไรก้อนโตก่อนไหลลง"
+                        )
 
-                    # Trigger C: Opposite Structure Break (CHoCH / BOS) — ONLY breaks formed AFTER entry!
-                    if not reversal_trigger and market_context:
-                        st_ctx = market_context.get("structure") or {}
-                        for brk in (st_ctx.get("breaks") or []):
-                            brk_ts = int(brk.get("time") or brk.get("timestamp") or 0)
+                    # Trigger B: Strong Rejection Wick near target (peaked >= 70% TP or >= $2.50)
+                    wick_threshold = 0.60
+                    if not reversal_trigger and (tp_progress >= 0.70 or flt_usd >= 2.50) and opp_wick_ratio >= wick_threshold and flt_usd < (highest_usd * 0.85):
+                        reversal_trigger = "BEARISH_REJECTION_WICK" if side == "BUY" else "BULLISH_REJECTION_WICK"
+                        reversal_trigger_th = (
+                            f"เกิดแท่งเทียนทิ้งไส้{'บน' if side == 'BUY' else 'ล่าง'}ปฏิเสธราคาชัดเจนใกล้เป้า TP "
+                            f"({opp_wick_ratio*100:.0f}% ของแท่ง) ขณะบวก +${flt_usd:.2f}"
+                        )
+
+                    # Trigger C: Fresh Opposite Structure Break (CHoCH / BOS) when significantly in profit (>= 60% TP)
+                    if not reversal_trigger and market_context and (tp_progress >= 0.60 or flt_usd >= 2.00):
+                        for brk in (ctx_st.get("breaks") or []):
+                            brk_ts = self._normalize_bar_ts(brk.get("time") or brk.get("timestamp"), wall_ts)
                             if brk_ts <= filled_ts:
                                 continue
                             if brk.get("type") in ("CHOCH", "BOS"):
                                 if (side == "BUY" and brk.get("direction") == "BEARISH") or (side == "SELL" and brk.get("direction") == "BULLISH"):
                                     reversal_trigger = f"OPPOSITE_{brk.get('type')}"
-                                    reversal_trigger_th = f"โครงสร้างตลาดเกิดสัญญาณกลับตัวใหม่ {brk.get('type')} {brk.get('direction')}"
+                                    reversal_trigger_th = f"โครงสร้างตลาดเกิดสัญญาณกลับตัวใหม่ {brk.get('type')} {brk.get('direction')} ขณะบวก +${flt_usd:.2f}"
+                                    break
+                                    reversal_trigger_th = f"โครงสร้างตลาดเกิดสัญญาณกลับตัวใหม่ {brk.get('type')} {brk.get('direction')} ขณะบวก +${flt_usd:.2f}"
                                     break
 
-                    # Trigger D (Rapid Fire MTF S/R + Candlestick Rejection):
-                    # When price reaches an opposing MTF Resistance (BUY) / MTF Support (SELL) and prints
-                    # a fresh opposing candlestick pattern AFTER entry, bank the profit immediately!
-                    if not reversal_trigger and is_rapid and market_context:
+                    # Trigger D: Opposing MTF S/R + Fresh Opposing Candlestick Rejection — UTC+2 normalized!
+                    if not reversal_trigger and market_context and fresh_opp_candle and flt_usd >= 0.35:
                         mtf_sr_ctx = order.get("mtf_sr_context") or {}
                         opp_zone = mtf_sr_ctx.get("nearest_resistance") if side == "BUY" else mtf_sr_ctx.get("nearest_support")
-                        st_ctx = market_context.get("structure") or {}
-                        cb_ctx = st_ctx.get("candle_behavior") or {}
-                        opp_bias = "BEARISH" if side == "BUY" else "BULLISH"
-                        fresh_opp_candle = next(
-                            (
-                                cp for cp in reversed(cb_ctx.get("recent_patterns") or [])
-                                if int(cp.get("t") or 0) > filled_ts
-                                and str(cp.get("bias") or "").upper() == opp_bias
-                            ),
-                            None,
-                        )
-                        if opp_zone and fresh_opp_candle:
+                        if opp_zone:
                             dist_wall = abs(current_price - float(opp_zone.get("mid") or current_price))
-                            if dist_wall <= 0.55:
+                            if dist_wall <= 0.70:
                                 reversal_trigger = "MTF_SR_CANDLE_REJECTION"
                                 reversal_trigger_th = (
                                     f"ราคาชนแนว{'ต้าน' if side == 'BUY' else 'รับ'} {opp_zone.get('timeframe', 'MTF')} "
                                     f"({float(opp_zone.get('mid') or 0):.2f}) + เกิด {fresh_opp_candle.get('label_th', opp_bias)}"
                                 )
 
-                    if reversal_trigger:
+                if is_winning and reversal_trigger:
                         order["status"] = "CLOSED_REVERSAL_PROFIT_LOCK"
                         order["closed_ts"] = now_ts
-                        order["close_price"] = current_price
+                        order["close_price"] = eff_exit_px
                         order["close_reason"] = "REVERSAL_PROFIT_LOCK"
                         order["realized_pnl_r"] = flt_r
                         order["realized_pnl_usd"] = flt_usd
                         order["management_note_th"] = (
-                            f"💰 ชิงปิดทำกำไรล่วงหน้า (Reversal Profit Lock): {reversal_trigger_th} "
-                            f"ล็อกกำไรสำเร็จ (+{flt_r:+.2f}R, ${flt_usd:+.2f}) ก่อนตลาดจะย่อกลับไปชน SL"
+                            f"💰 ชิงปิดเก็บกำไรเร็ว (Profit Harvest): {reversal_trigger_th} "
+                            f"ล็อกกำไรสำเร็จ (${flt_usd:+.2f}, {flt_r:+.2f}R) ก่อนกราฟพลิกกลับ"
                         )
                         self.order_history.append(dict(order))
+                        if order.get("broker_ticket"):
+                            self.queue_ea_action(
+                                "CLOSE_ORDER",
+                                {"ticket": int(order["broker_ticket"]), "symbol": order_sym},
+                                signal_id=f"{order['order_id']}-REV-CLOSE",
+                            )
                         last_event = {
                             "type": "TRADE_CLOSED_REVERSAL_PROFIT_LOCK",
                             "order_id": order["order_id"],
@@ -1327,29 +2229,15 @@ class OrderLifecycleManager:
                             "pnl_usd": flt_usd,
                             "broker_ticket": order.get("broker_ticket"),
                             "order": dict(order),
-                            "message": f"💰 ชิงปิดทำกำไรล่วงหน้า: ล็อกกำไร {side} (+{flt_r:+.2f}R, ${flt_usd:+.2f}) หลังพบสัญญาณกลับตัว ({reversal_trigger})",
+                            "message": f"💰 ชิงปิดเก็บกำไรเร็ว: {side} (${flt_usd:+.2f}) — {reversal_trigger}",
                         }
                         continue
 
                 # 0.8 Rapid Fire MTF S/R Breakdown + Opposing Candle Cut (ตัดขาดทุนเมื่อหลุดแนวรับ/ต้าน TF ใหญ่จริง)
-                if is_rapid and holding_seconds >= 120 and flt_r <= -0.60 and market_context:
+                if is_rapid and holding_seconds >= 120 and flt_r <= -0.60 and market_context and fresh_opp_candle:
                     mtf_sr_ctx = order.get("mtf_sr_context") or {}
                     prot_zone = mtf_sr_ctx.get("nearest_support") if side == "BUY" else mtf_sr_ctx.get("nearest_resistance")
-                    st_ctx = market_context.get("structure") or {}
-                    cb_ctx = st_ctx.get("candle_behavior") or {}
-                    opp_bias = "BEARISH" if side == "BUY" else "BULLISH"
-                    fresh_opp_candle = next(
-                        (
-                            cp for cp in reversed(cb_ctx.get("recent_patterns") or [])
-                            if (
-                                (int(cp.get("t") or 0) - 7200 if int(cp.get("t") or 0) > (wall_ts + 60) else int(cp.get("t") or 0))
-                                > filled_ts
-                            )
-                            and str(cp.get("bias") or "").upper() == opp_bias
-                        ),
-                        None,
-                    )
-                    if prot_zone and fresh_opp_candle:
+                    if prot_zone:
                         broke_sr = (
                             (side == "BUY" and current_price < float(prot_zone.get("low") or 0) - 0.35)
                             or (side == "SELL" and current_price > float(prot_zone.get("high") or 0) + 0.35)
@@ -1366,6 +2254,12 @@ class OrderLifecycleManager:
                                 f"({float(prot_zone.get('mid') or 0):.2f}) + {fresh_opp_candle.get('label_th', opp_bias)} ({flt_r:+.2f}R)"
                             )
                             self.order_history.append(dict(order))
+                            if order.get("broker_ticket"):
+                                self.queue_ea_action(
+                                    "CLOSE_ORDER",
+                                    {"ticket": int(order["broker_ticket"]), "symbol": order_sym},
+                                    signal_id=f"{order['order_id']}-CUT-CLOSE",
+                                )
                             last_event = {
                                 "type": "ORDER_CLOSED_DISADVANTAGE",
                                 "order_id": order["order_id"],
@@ -1378,12 +2272,60 @@ class OrderLifecycleManager:
                             }
                             continue
 
-                active_sl = float(order.get("stop_mt5") or (be_sl if order.get("sl_moved_breakeven") else stop))
+                # =====================================================================
+                # 0.9 Verify & Retry MODIFY_ORDER on Live MT5 Orders (Zero Dropped SL/TP Updates!)
+                # =====================================================================
+                active_sl = float(order.get("desired_stop_mt5") or order.get("stop_mt5") or (be_sl if order.get("sl_moved_breakeven") else stop))
                 is_live_mt5_order = bool(is_ea_managed and order.get("broker_ticket"))
 
-                # For live MT5 orders with real broker Hard SL/TP, NEVER virtually close on server-side
-                # candle High/Low or external feed ticks — let MT5 broker execute exact SL/TP!
                 if is_live_mt5_order:
+                    des_sl = float(order.get("desired_stop_mt5") or order.get("stop_mt5") or 0.0)
+                    des_tp = float(order.get("desired_target_mt5") or order.get("target_mt5") or 0.0)
+                    real_sl = float(order.get("mt5_real_sl") or 0.0)
+                    real_tp = float(order.get("mt5_real_tp") or 0.0)
+
+                    # Only request SL modify if desired SL is strictly tighter than real MT5 SL AND currently valid vs eff_exit_px
+                    sl_better = des_sl > 0.0 and (
+                        real_sl <= 0.0
+                        or (side == "BUY" and des_sl > real_sl + eps_px)
+                        or (side == "SELL" and des_sl < real_sl - eps_px)
+                    )
+                    sl_valid_now = (
+                        (side == "BUY" and (eff_exit_px - des_sl) >= (min_stop_buf * 0.85))
+                        or (side == "SELL" and (des_sl - eff_exit_px) >= (min_stop_buf * 0.85))
+                    )
+                    sl_needs_sync = sl_better and sl_valid_now
+
+                    # Only request TP modify if desired TP is strictly closer (compressed) or explicitly promoted AND valid vs eff_exit_px
+                    tp_differs = des_tp > 0.0 and real_tp > 0.0 and (
+                        (side == "BUY" and des_tp < real_tp - eps_px)
+                        or (side == "SELL" and des_tp > real_tp + eps_px)
+                        or (bool(order.get("is_promoted_runner")) and abs(des_tp - real_tp) > eps_px)
+                    )
+                    tp_valid_now = (
+                        (side == "BUY" and (des_tp - eff_exit_px) >= (min_tp_buf * 0.85))
+                        or (side == "SELL" and (eff_exit_px - des_tp) >= (min_tp_buf * 0.85))
+                    )
+                    tp_needs_sync = tp_differs and tp_valid_now
+
+                    last_mod_ts = int(order.get("last_modify_dispatch_ts") or 0)
+                    if (sl_needs_sync or tp_needs_sync) and (wall_ts - last_mod_ts) >= 2:
+                        order["last_modify_dispatch_ts"] = wall_ts
+                        send_sl = round(des_sl if sl_needs_sync else (real_sl if real_sl > 0.0 else des_sl), pip_digits)
+                        send_tp = round(des_tp if tp_needs_sync else (real_tp if real_tp > 0.0 else des_tp), pip_digits)
+                        self.queue_ea_action(
+                            "MODIFY_ORDER",
+                            {
+                                "ticket": int(order["broker_ticket"]),
+                                "symbol": order_sym,
+                                "new_sl": send_sl,
+                                "new_tp": send_tp,
+                            },
+                            signal_id=f"{order['order_id']}-MOD-{wall_ts // 2}",
+                        )
+
+                    # For live MT5 orders with real broker Hard SL/TP, NEVER virtually close on server-side
+                    # candle High/Low or external feed ticks — let MT5 broker execute exact SL/TP!
                     remaining_orders.append(order)
                     continue
 
@@ -1392,29 +2334,32 @@ class OrderLifecycleManager:
                 eval_lo = current_price if holding_seconds < 60 else bar_lo
 
                 # 1. Full Target TP2
+                cur_target_eval = float(order.get("target_mt5") or target)
                 hit_tp2 = False
-                if side == "BUY" and eval_hi >= target:
+                if side == "BUY" and eval_hi >= cur_target_eval:
                     hit_tp2 = True
-                elif side == "SELL" and eval_lo <= target:
+                elif side == "SELL" and eval_lo <= cur_target_eval:
                     hit_tp2 = True
 
                 if hit_tp2:
+                    realized_tp_usd = round(abs(cur_target_eval - filled_p) * lot * order_contract, 2)
+                    realized_tp_r = round(realized_tp_usd / risk_usd, 2)
                     order["status"] = "CLOSED_TP2"
                     order["closed_ts"] = now_ts
-                    order["close_price"] = target
+                    order["close_price"] = cur_target_eval
                     order["close_reason"] = "TP2_FULL_TARGET"
-                    order["realized_pnl_r"] = rr
-                    order["realized_pnl_usd"] = round(risk_usd * rr, 2)
-                    order["management_note_th"] = f"🏆 ชนะแตะเป้า TP2 ({target}) สมบูรณ์! (+{rr:.2f}R)"
+                    order["realized_pnl_r"] = realized_tp_r
+                    order["realized_pnl_usd"] = realized_tp_usd
+                    order["management_note_th"] = f"🏆 ชนะแตะเป้า TP ({cur_target_eval}) สมบูรณ์! (+{realized_tp_r:.2f}R)"
                     self.order_history.append(dict(order))
                     last_event = {
                         "type": "TRADE_CLOSED_TP2",
                         "order_id": order["order_id"],
                         "side": side,
-                        "pnl_r": rr,
+                        "pnl_r": realized_tp_r,
                         "broker_ticket": order.get("broker_ticket"),
                         "order": dict(order),
-                        "message": f"🏆 ชนะแตะเป้า TP2 สมบูรณ์! {side} {order_sym} (+{rr:.2f}R)",
+                        "message": f"🏆 ชนะแตะเป้า TP สมบูรณ์! {side} {order_sym} (+{realized_tp_r:.2f}R)",
                     }
                     continue
 
@@ -1449,7 +2394,7 @@ class OrderLifecycleManager:
                     }
                     continue
 
-                # 2. Stop Loss / Breakeven SL
+                # 2. Stop Loss / Breakeven SL / Ratchet SL
                 hit_sl = False
                 if side == "BUY" and eval_lo <= active_sl:
                     hit_sl = True
@@ -1457,119 +2402,56 @@ class OrderLifecycleManager:
                     hit_sl = True
 
                 if hit_sl:
-                    if int(order.get("trailing_step_index") or 0) > 0:
-                        locked_r = float(order.get("locked_r") or 0.60)
+                    sl_delta = (active_sl - filled_p) if side == "BUY" else (filled_p - active_sl)
+                    sl_pnl_usd = round(sl_delta * lot * order_contract, 2)
+                    sl_pnl_r = round(sl_pnl_usd / risk_usd, 2)
+                    if int(order.get("trailing_step_index") or 0) > 0 or int(order.get("ratchet_stage") or 0) >= 3:
                         order["status"] = "CLOSED_TRAILING"
-                        order["realized_pnl_r"] = locked_r
-                        order["realized_pnl_usd"] = round(risk_usd * locked_r, 2)
-                        order["management_note_th"] = f"🔒 ชน Trailing Stop ({active_sl}) ล็อกกำไร (+{locked_r:.2f}R)"
+                        order["realized_pnl_r"] = sl_pnl_r
+                        order["realized_pnl_usd"] = sl_pnl_usd
+                        order["management_note_th"] = f"🔒 ชน Trailing/Ratchet SL ({active_sl}) ล็อกกำไร (${sl_pnl_usd:+.2f})"
                         last_event = {
                             "type": "TRADE_CLOSED_TRAILING",
                             "order_id": order["order_id"],
                             "side": side,
-                            "pnl_r": locked_r,
+                            "pnl_r": sl_pnl_r,
                             "broker_ticket": order.get("broker_ticket"),
                             "order": dict(order),
-                            "message": f"🔒 ชน Trailing Stop ล็อกกำไร (+{locked_r:.2f}R)",
+                            "message": order["management_note_th"],
                         }
                     elif order.get("sl_moved_breakeven"):
                         order["status"] = "CLOSED_BREAKEVEN"
-                        order["realized_pnl_r"] = 0.50
-                        order["realized_pnl_usd"] = round(risk_usd * 0.50, 2)
-                        order["management_note_th"] = f"🟢 ชน SL บังทุน ({active_sl}) ล็อกกำไรไม้แรก (+0.50R)"
+                        order["realized_pnl_r"] = sl_pnl_r
+                        order["realized_pnl_usd"] = sl_pnl_usd
+                        order["management_note_th"] = f"🟢 ชน SL บังทุน ({active_sl}) ปลอดภัย (${sl_pnl_usd:+.2f})"
                         last_event = {
                             "type": "TRADE_CLOSED_BREAKEVEN",
                             "order_id": order["order_id"],
                             "side": side,
-                            "pnl_r": 0.50,
+                            "pnl_r": sl_pnl_r,
                             "broker_ticket": order.get("broker_ticket"),
                             "order": dict(order),
-                            "message": f"🟢 ชน SL บังทุน ล็อกกำไรไม้แรก (+0.50R)",
+                            "message": order["management_note_th"],
                         }
                     else:
                         order["status"] = "CLOSED_SL"
-                        order["realized_pnl_r"] = -1.00
-                        order["realized_pnl_usd"] = -risk_usd
-                        order["management_note_th"] = f"🔴 ชน Stop Loss ({stop}) จบแผนตามวินัย (-1.00R)"
+                        order["realized_pnl_r"] = sl_pnl_r
+                        order["realized_pnl_usd"] = sl_pnl_usd
+                        order["management_note_th"] = f"🔴 ชน Stop Loss ({active_sl}) จบแผนตามวินัย ({sl_pnl_r:+.2f}R)"
                         last_event = {
                             "type": "TRADE_CLOSED_SL",
                             "order_id": order["order_id"],
                             "side": side,
-                            "pnl_r": -1.00,
+                            "pnl_r": sl_pnl_r,
                             "broker_ticket": order.get("broker_ticket"),
                             "order": dict(order),
-                            "message": f"🔴 ออเดอร์ชน Stop Loss ที่ {stop} (-1.00R)",
+                            "message": f"🔴 ออเดอร์ชน Stop Loss ที่ {active_sl} ({sl_pnl_r:+.2f}R)",
                         }
                     order["closed_ts"] = now_ts
                     order["close_price"] = active_sl
                     order["close_reason"] = "BREAKEVEN_SL" if order.get("sl_moved_breakeven") else "STOP_LOSS"
                     self.order_history.append(dict(order))
                     continue
-
-                # 3. TP1 Partial Profit & Breakeven SL
-                if not order.get("tp1_hit"):
-                    hit_tp1 = False
-                    if side == "BUY" and bar_hi >= tp1:
-                        hit_tp1 = True
-                    elif side == "SELL" and bar_lo <= tp1:
-                        hit_tp1 = True
-
-                    if hit_tp1:
-                        order["tp1_hit"] = True
-                        order["tp1_hit_ts"] = now_ts
-                        order["sl_moved_breakeven"] = True
-                        order["stop_mt5"] = be_sl
-                        order["management_note_th"] = (
-                            f"🟢 ราคาแตะ TP1 ({tp1}) แล้ว! แนะนำแบ่งปิด 50% "
-                            f"และเลื่อน Stop Loss มาบังทุนที่ {be_sl} ทันที"
-                        )
-                        last_event = {
-                            "type": "TP1_REACHED",
-                            "order_id": order["order_id"],
-                            "side": side,
-                            "be_sl": be_sl,
-                            "message": f"🟢 แตะเป้า TP1 ({tp1}) แล้ว! แบ่งปิด 50% และเลื่อน SL บังทุน",
-                        }
-
-                # 4. Step Trailing Stop after TP1
-                step_trailing_cfg = (config or {}).get("step_trailing") or {}
-                if order.get("tp1_hit") and step_trailing_cfg.get("enabled", True):
-                    trail_steps = step_trailing_cfg.get("steps") or [
-                        {"trigger_r": 1.4, "lock_r": 0.60},
-                        {"trigger_r": 1.8, "lock_r": 1.00},
-                        {"trigger_r": 2.2, "lock_r": 1.40},
-                    ]
-                    cur_step_idx = int(order.get("trailing_step_index") or 0)
-                    highest_r = float(order.get("highest_pnl_r", flt_r))
-                    sl_dist = float(order.get("initial_sl_dist") or abs(entry - stop) or (risk_usd / max(0.01, lot * order_contract)))
-                    min_dist = 0.0005 if ("EUR" in order_sym or "GBP" in order_sym) else 0.50
-                    if sl_dist < (0.0001 if ("EUR" in order_sym or "GBP" in order_sym) else 0.10):
-                        sl_dist = max(min_dist, risk_usd / max(0.01, lot * order_contract))
-
-                    for idx_step, step in enumerate(trail_steps, 1):
-                        trig_r = float(step.get("trigger_r", 999.0))
-                        lck_r = float(step.get("lock_r", 0.0))
-                        if highest_r >= trig_r and idx_step > cur_step_idx:
-                            cand_sl = round(entry + (lck_r * sl_dist), pip_digits) if side == "BUY" else round(entry - (lck_r * sl_dist), pip_digits)
-                            cur_sl = float(order.get("stop_mt5") or 0.0)
-                            improves_sl = (cand_sl > cur_sl) if side == "BUY" else (cur_sl <= 0.0 or cand_sl < cur_sl)
-                            if improves_sl:
-                                order["trailing_step_index"] = idx_step
-                                order["stop_mt5"] = cand_sl
-                                order["locked_r"] = lck_r
-                                order["management_note_th"] = (
-                                    f"🔒 Step Trailing #{idx_step}: ล็อกกำไรที่ +{lck_r:.2f}R "
-                                    f"(ขยับ SL เป็น {cand_sl})"
-                                )
-                                last_event = {
-                                    "type": "TRAILING_STOP_UPDATED",
-                                    "order_id": order["order_id"],
-                                    "side": side,
-                                    "new_sl": cand_sl,
-                                    "locked_r": lck_r,
-                                    "step_index": idx_step,
-                                    "message": f"🔒 Step Trailing: ล็อกกำไรที่ +{lck_r:.2f}R (SL {cand_sl})",
-                                }
 
                 remaining_orders.append(order)
 
@@ -1697,6 +2579,13 @@ class OrderLifecycleManager:
                     self.active_orders = [x for x in self.active_orders if x.get("order_id") != order_id]
                     self._sync_primary()
                     self.save_to_disk()
+                    bt = o.get("broker_ticket")
+                    if bt:
+                        self.queue_ea_action(
+                            "CLOSE_ORDER",
+                            {"ticket": int(bt), "symbol": o.get("symbol", "XAUUSD")},
+                            signal_id=f"{order_id}-CANCEL",
+                        )
                     return {"type": "ORDER_CANCELLED", "order_id": order_id, "message": "ยกเลิกคำสั่งเรียบร้อย"}
             return None
         else:
@@ -1706,10 +2595,38 @@ class OrderLifecycleManager:
                     o["closed_ts"] = int(time.time())
                     o["close_reason"] = reason
                     self.order_history.append(dict(o))
+                    bt = o.get("broker_ticket")
+                    if bt:
+                        self.queue_ea_action(
+                            "CLOSE_ORDER",
+                            {"ticket": int(bt), "symbol": o.get("symbol", "XAUUSD")},
+                            signal_id=f"{o.get('order_id')}-CANCEL",
+                        )
             self.active_orders = [o for o in self.active_orders if o.get("status") == "FILLED"]
             self._sync_primary()
             self.save_to_disk()
             return {"type": "ORDER_CANCELLED", "message": "ยกเลิกคำสั่งที่รอทั้งหมดเรียบร้อย"}
+
+    def purge_unexecuted_order(
+        self,
+        order_id: str,
+        reason: str = "GHOST_UNMATCHED_CLEANUP",
+    ) -> Optional[Dict[str, Any]]:
+        """Silently remove an unexecuted order that never received an MT5 ticket
+        without recording a fake closed trade in history or firing close notifications."""
+        if not order_id:
+            return None
+        before = len(self.active_orders)
+        self.active_orders = [o for o in self.active_orders if o.get("order_id") != order_id]
+        if len(self.active_orders) == before:
+            return None
+        self._sync_primary()
+        self.save_to_disk()
+        return {
+            "type": "ORDER_PURGED_GHOST",
+            "order_id": order_id,
+            "reason": reason,
+        }
 
     def fill_now(self, current_price: float, order_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """User pressed fill now for pending order(s)."""
@@ -1966,10 +2883,11 @@ class OrderLifecycleManager:
         )
         if is_rejection:
             target_ord["ea_last_error"] = rec.get("error_msg") or status
-            # If this order never got an MT5 ticket, purge it from active orders immediately
-            if not target_ord.get("broker_ticket"):
+            # If this order never got an MT5 ticket, purge it silently from active orders immediately
+            if not self._has_valid_broker_ticket(target_ord):
                 oid = target_ord.get("order_id")
-                self.cancel_active_order(reason=f"MT5_{status}", order_id=oid)
+                if oid:
+                    self.purge_unexecuted_order(oid, reason=f"MT5_{status}")
                 return True
             self._sync_primary()
             self.save_to_disk()
@@ -1990,9 +2908,34 @@ class OrderLifecycleManager:
             if fill_px > 0.0:
                 target_ord["entry_mt5"] = fill_px
                 target_ord["filled_price"] = fill_px
+                target_ord["mt5_real_open_price"] = fill_px
+                self._recompute_order_anchors(target_ord)
+            rep_sl = float(rec.get("sl") or 0.0)
+            rep_tp = float(rec.get("tp") or 0.0)
+            if rep_sl > 0.0:
+                target_ord["mt5_real_sl"] = rep_sl
+                target_ord["stop_mt5"] = rep_sl
+                target_ord["desired_stop_mt5"] = rep_sl
+            if rep_tp > 0.0:
+                target_ord["mt5_real_tp"] = rep_tp
+                target_ord["target_mt5"] = rep_tp
+                target_ord["desired_target_mt5"] = rep_tp
+                target_ord["initial_target_mt5"] = rep_tp
+                self._recompute_order_anchors(target_ord)
             target_ord["status"] = "FILLED"
             if not target_ord.get("filled_ts"):
                 target_ord["filled_ts"] = now_ts
+            # Enrich execution report with lifecycle metadata so notifications always carry accurate strategy badge
+            rec["strategy_badge"] = target_ord.get("strategy_badge")
+            rec["strategy_mode"] = target_ord.get("strategy_mode")
+            rec["is_rapid_fire"] = target_ord.get("is_rapid_fire")
+            rec["actual_risk_usd"] = target_ord.get("actual_risk_usd")
+            rec["potential_profit_usd"] = target_ord.get("potential_profit_usd")
+            rec["reward_risk"] = target_ord.get("reward_risk")
+            if not rec.get("sl") and target_ord.get("desired_stop_mt5"):
+                rec["sl"] = target_ord.get("desired_stop_mt5")
+            if not rec.get("tp") and target_ord.get("desired_target_mt5"):
+                rec["tp"] = target_ord.get("desired_target_mt5")
         elif status == "PARTIAL_CLOSED":
             closed_lot = float(rec.get("lot") or 0.0)
             cur_lot = float(target_ord.get("lot_size") or 0.0)
@@ -2000,15 +2943,19 @@ class OrderLifecycleManager:
                 target_ord["lot_size"] = round(cur_lot - closed_lot, 2)
             new_sl = float(rec.get("sl") or 0.0)
             if new_sl > 0.0:
+                target_ord["mt5_real_sl"] = new_sl
                 target_ord["stop_mt5"] = new_sl
+                target_ord["desired_stop_mt5"] = new_sl
                 target_ord["sl_moved_breakeven"] = True
             target_ord["tp1_hit"] = True
         elif status == "MODIFIED":
             new_sl = float(rec.get("sl") or 0.0)
             new_tp = float(rec.get("tp") or 0.0)
             if new_sl > 0.0:
+                target_ord["mt5_real_sl"] = new_sl
                 target_ord["stop_mt5"] = new_sl
             if new_tp > 0.0:
+                target_ord["mt5_real_tp"] = new_tp
                 target_ord["target_mt5"] = new_tp
         elif status in ("CLOSED", "DEAL_CLOSED"):
             deal_profit = float(rec.get("profit") or 0.0)
@@ -2041,14 +2988,233 @@ class OrderLifecycleManager:
         self.save_to_disk()
         return True
 
+    @staticmethod
+    def _normalize_mt5_symbol(raw_sym: str) -> str:
+        s = str(raw_sym or "XAUUSD").upper().strip()
+        if "XAU" in s or "GOLD" in s:
+            return "XAUUSD"
+        if "BTC" in s:
+            return "BTCUSD"
+        if "EURUSD" in s:
+            return "EURUSD"
+        if "GBPUSD" in s:
+            return "GBPUSD"
+        return s
+
+    def _adopt_mt5_position(
+        self,
+        pos: Dict[str, Any],
+        now_ts: int,
+        expected_symbol: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Auto-adopt an open MT5 position opened outside KAIROS (Manual / Mobile / Other EA)
+        and manage it with Option 2: Full Fast Profit Harvester (Hard SL + Spread-Safe BE+ + Ratchet SL + TP Compression + Reversal Harvest)."""
+        tk_str = str(pos.get("ticket") or "").strip()
+        if not tk_str:
+            return None
+        norm_sym = self._normalize_mt5_symbol(str(pos.get("symbol") or "XAUUSD"))
+        if expected_symbol and norm_sym != expected_symbol.upper():
+            return None
+
+        raw_type = str(pos.get("type") or "").upper()
+        side = "BUY" if "BUY" in raw_type else ("SELL" if "SELL" in raw_type else "")
+        if not side:
+            return None
+
+        open_px = float(pos.get("open_price") or 0.0)
+        if open_px <= 0.0:
+            return None
+
+        is_btc = "BTC" in norm_sym
+        is_forex = ("EUR" in norm_sym or "GBP" in norm_sym or ("USD" in norm_sym and "XAU" not in norm_sym and not is_btc))
+        pip_digits = 5 if is_forex else 2
+        contract_size = 1.0 if is_btc else (100000.0 if is_forex else 100.0)
+        point_size = 0.00001 if is_forex else 0.01
+
+        lot = round(max(0.01, float(pos.get("lots") or pos.get("volume") or pos.get("lot") or 0.01)), 2)
+        pos_sl = round(float(pos.get("sl") or 0.0), pip_digits)
+        pos_tp = round(float(pos.get("tp") or 0.0), pip_digits)
+        real_pnl = round(float(pos.get("profit") or 0.0), 2)
+        magic_val = int(pos.get("magic") or 0)
+        comment_str = str(pos.get("comment") or "").strip()
+
+        # Default Emergency Hard SL if user opened a manual trade with SL=0!
+        emerg_sl_dist = 45.0 if is_btc else (0.0035 if is_forex else 4.00)
+        if pos_sl <= 0.0:
+            des_sl = round(open_px - emerg_sl_dist, pip_digits) if side == "BUY" else round(open_px + emerg_sl_dist, pip_digits)
+        else:
+            des_sl = pos_sl
+
+        sl_dist = abs(open_px - des_sl) if des_sl > 0.0 else emerg_sl_dist
+        # Virtual TP reference ($2.50 Gold) when manual trade has TP=0 so Ratchet SL & Reversal Harvest still protect profits!
+        default_tp_dist = 35.0 if is_btc else (0.0025 if is_forex else 2.50)
+        tp_dist = abs(pos_tp - open_px) if pos_tp > 0.0 else default_tp_dist
+        eff_tp = pos_tp if pos_tp > 0.0 else (round(open_px + default_tp_dist, pip_digits) if side == "BUY" else round(open_px - default_tp_dist, pip_digits))
+        tp1 = round(open_px + (tp_dist * 0.5), pip_digits) if side == "BUY" else round(open_px - (tp_dist * 0.5), pip_digits)
+        risk_usd = round(max(1.0, sl_dist * lot * contract_size), 2)
+        pot_profit_usd = round(max(1.0, tp_dist * lot * contract_size), 2)
+        rr = round(tp_dist / max(0.01, sl_dist), 2)
+
+        is_kairos_magic = (magic_val == 797979)
+        strat_mode = "MT5_MANUAL" if not is_kairos_magic else ("SMC_SWING" if "SMC" in comment_str.upper() else "RAPID_FIRE")
+        badge = "🖐️ MT5 Manual" if not is_kairos_magic else ("🏛️ SMC Swing" if strat_mode == "SMC_SWING" else "⚡ Rapid Fire")
+        # Option 2: Manual orders use Full Fast Profit Harvester (`is_rapid_fire=True`)!
+        use_fast_harvester = (strat_mode != "SMC_SWING")
+
+        adopted: Dict[str, Any] = {
+            "order_id": f"MT5-MAN-{norm_sym}-{side}-{tk_str}" if not is_kairos_magic else f"K79-SYNC-{norm_sym}-{side}-{tk_str}",
+            "order_index": len(self.active_orders) + 1,
+            "symbol": norm_sym,
+            "pip_digits": pip_digits,
+            "contract_size": contract_size,
+            "point_size": point_size,
+            "side": side,
+            "strategy_mode": strat_mode,
+            "strategy_badge": badge,
+            "comment": comment_str or f"MT5-MAN-{side}",
+            "purpose": "MANUAL_ADOPTED" if not is_kairos_magic else "SYNCED",
+            "purpose_th": "ไม้มือ MT5 (KAIROS ดูแลเก็บเร็ว)" if not is_kairos_magic else f"ไม้ซิงก์ ({badge})",
+            "execution_type": "MARKET",
+            "order_type": f"{side} MT5 ({'Manual' if not is_kairos_magic else 'Synced'})",
+            "status": "FILLED",
+            "timeframe": "M1",
+            "trading_style": "rapid_fire_test" if use_fast_harvester else "intraday",
+            "is_robot_scalper": False,
+            "is_rapid_fire": use_fast_harvester,
+            "is_manual_mt5": not is_kairos_magic,
+            "mt5_magic": magic_val,
+            "broker_ticket": int(tk_str) if tk_str.isdigit() else tk_str,
+            "ea_dispatch_status": "ADOPTED_MT5",
+            "entry_mt5": round(open_px, pip_digits),
+            "filled_price": round(open_px, pip_digits),
+            "mt5_real_open_price": round(open_px, pip_digits),
+            "stop_mt5": pos_sl if pos_sl > 0.0 else des_sl,
+            "initial_stop_mt5": des_sl,
+            "desired_stop_mt5": des_sl,
+            "mt5_real_sl": pos_sl,
+            "initial_sl_dist": round(sl_dist, pip_digits),
+            "target_mt5": pos_tp if pos_tp > 0.0 else eff_tp,
+            "initial_target_mt5": eff_tp,
+            "desired_target_mt5": pos_tp if pos_tp > 0.0 else 0.0,
+            "mt5_real_tp": pos_tp,
+            "initial_tp_dist": round(tp_dist, pip_digits),
+            "tp1_mt5": tp1,
+            "ratchet_stage": 0,
+            "tp_compression_stage": 0,
+            "trailing_step_index": 0,
+            "lot_size": lot,
+            "actual_risk_usd": risk_usd,
+            "potential_profit_usd": pot_profit_usd,
+            "reward_risk": rr,
+            "confluence_score": 75,
+            "created_ts": now_ts,
+            "created_bkk": _now_bkk_str(now_ts),
+            "filled_ts": now_ts - 12,
+            "tp1_hit": False,
+            "sl_moved_breakeven": False,
+            "floating_pnl_usd": real_pnl,
+            "mt5_real_pnl_usd": real_pnl,
+            "mt5_real_pnl_ts": now_ts,
+            "floating_pnl_r": round(real_pnl / risk_usd, 2),
+            "highest_pnl_r": round(real_pnl / risk_usd, 2),
+            "highest_pnl_usd": real_pnl,
+            "highest_tp_progress": 0.0,
+            "lowest_pnl_r": round(real_pnl / risk_usd, 2),
+            "management_note_th": (
+                f"🖐️ รับดูแลไม้มือ MT5 #{tk_str} ({side} {lot:.2f} @ {open_px:.2f}) เต็มระบบเก็บเร็ว "
+                f"(Spread-Safe BE+ / Ratchet SL / TP Compression / Reversal Harvest)"
+            ),
+        }
+        self._recompute_order_anchors(adopted)
+        return adopted
+
+    def _adopt_mt5_pending(
+        self,
+        po: Dict[str, Any],
+        now_ts: int,
+        expected_symbol: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Auto-adopt an untracked MT5 pending order so it appears on Dashboard and can be managed."""
+        tk_str = str(po.get("ticket") or "").strip()
+        if not tk_str:
+            return None
+        norm_sym = self._normalize_mt5_symbol(str(po.get("symbol") or "XAUUSD"))
+        if expected_symbol and norm_sym != expected_symbol.upper():
+            return None
+        raw_type = str(po.get("type") or "").upper()
+        side = "BUY" if "BUY" in raw_type else ("SELL" if "SELL" in raw_type else "")
+        if not side:
+            return None
+        open_px = float(po.get("open_price") or 0.0)
+        if open_px <= 0.0:
+            return None
+
+        is_btc = "BTC" in norm_sym
+        is_forex = ("EUR" in norm_sym or "GBP" in norm_sym or ("USD" in norm_sym and "XAU" not in norm_sym and not is_btc))
+        pip_digits = 5 if is_forex else 2
+        contract_size = 1.0 if is_btc else (100000.0 if is_forex else 100.0)
+        point_size = 0.00001 if is_forex else 0.01
+        lot = round(max(0.01, float(po.get("lots") or po.get("volume") or po.get("lot") or 0.01)), 2)
+        pos_sl = round(float(po.get("sl") or 0.0), pip_digits)
+        pos_tp = round(float(po.get("tp") or 0.0), pip_digits)
+        magic_val = int(po.get("magic") or 0)
+        is_kairos_magic = (magic_val == 797979)
+        comment_str = str(po.get("comment") or "").upper()
+        is_rapid = "RAPID" in comment_str
+        strat_mode = "RAPID_FIRE" if is_rapid else ("SMC_SWING" if is_kairos_magic else "MT5_MANUAL")
+        style_val = "rapid_fire_test" if is_rapid else "intraday"
+
+        return {
+            "order_id": f"MT5-PEND-{norm_sym}-{side}-{tk_str}",
+            "order_index": len(self.active_orders) + 1,
+            "symbol": norm_sym,
+            "pip_digits": pip_digits,
+            "contract_size": contract_size,
+            "point_size": point_size,
+            "side": side,
+            "strategy_mode": strat_mode,
+            "strategy_badge": "⚡ Rapid Pending" if is_rapid else ("🏛️ SMC Pending" if is_kairos_magic else "🖐️ MT5 Manual Pending"),
+            "comment": str(po.get("comment") or f"MT5-PEND-{side}"),
+            "purpose": "MANUAL_PENDING",
+            "purpose_th": "คำสั่งรอล่วงหน้า MT5 (Manual)",
+            "execution_type": "LIMIT",
+            "order_type": f"{side} PENDING (MT5)",
+            "status": "PENDING",
+            "timeframe": "M1",
+            "trading_style": style_val,
+            "is_rapid_fire": is_rapid,
+            "is_manual_mt5": not is_kairos_magic,
+            "mt5_magic": magic_val,
+            "broker_ticket": int(tk_str) if tk_str.isdigit() else tk_str,
+            "ea_dispatch_status": "ADOPTED_MT5",
+            "entry_mt5": round(open_px, pip_digits),
+            "stop_mt5": pos_sl,
+            "initial_stop_mt5": pos_sl,
+            "target_mt5": pos_tp,
+            "initial_target_mt5": pos_tp,
+            "tp1_mt5": pos_tp,
+            "lot_size": lot,
+            "actual_risk_usd": round(max(1.0, abs(open_px - pos_sl) * lot * contract_size), 2) if pos_sl > 0 else 4.0,
+            "potential_profit_usd": round(max(1.0, abs(pos_tp - open_px) * lot * contract_size), 2) if pos_tp > 0 else 4.0,
+            "reward_risk": round(abs(pos_tp - open_px) / max(0.01, abs(open_px - pos_sl)), 2) if (pos_sl > 0 and pos_tp > 0) else 1.0,
+            "created_ts": now_ts,
+            "created_bkk": _now_bkk_str(now_ts),
+            "floating_pnl_usd": 0.0,
+            "floating_pnl_r": 0.0,
+            "management_note_th": f"⏳ ซิงก์คำสั่งรอล่วงหน้า MT5 #{tk_str} ({side} @ {open_px:.2f}) เข้าสู่ Dashboard แล้ว",
+        }
+
     def reconcile_mt5_positions(
         self,
         open_positions: List[Dict[str, Any]],
         pending_orders: Optional[List[Dict[str, Any]]] = None,
         current_price: float = 0.0,
+        adopt_external: bool = True,
+        expected_symbol: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Reconcile active tracked orders against live MT5 positions & pending orders."""
-        if not self.has_active_order():
+        """Reconcile active tracked orders against live MT5 positions & pending orders,
+        and auto-adopt any untracked manual/external MT5 orders when adopt_external=True."""
+        if not self.has_active_order() and not open_positions and not pending_orders:
             return None
 
         pos_by_ticket: Dict[str, Dict[str, Any]] = {}
@@ -2087,8 +3253,8 @@ class OrderLifecycleManager:
                             changed = True
                             break
 
-            if not bt:
-                # Ghost Order Detection: Order never received a ticket from MT5
+            if not self._has_valid_broker_ticket(ord_item):
+                # Ghost Order Detection: Order never received a valid numeric ticket from MT5
                 miss = int(ord_item.get("reconcile_miss_count") or 0) + 1
                 ord_item["reconcile_miss_count"] = miss
                 age_sec = now_ts - int(ord_item.get("created_ts") or now_ts)
@@ -2102,40 +3268,82 @@ class OrderLifecycleManager:
                     oid = ord_item.get("order_id")
                     if oid:
                         clean_reason = f"GHOST_CLEANUP_{disp_st}" if is_failed_dispatch else "GHOST_UNMATCHED_CLEANUP"
-                        if ord_item.get("status") == "PENDING":
-                            reconcile_event = self.cancel_active_order(reason=clean_reason, order_id=oid)
-                        else:
-                            reconcile_event = self.close_order_by_id(
-                                oid,
-                                current_price=current_price or None,
-                                reason=clean_reason,
-                            )
+                        reconcile_event = self.purge_unexecuted_order(oid, reason=clean_reason)
                         changed = True
                 continue
 
             if bt in pos_by_ticket:
                 pos = pos_by_ticket[bt]
                 ord_item["reconcile_miss_count"] = 0
+                o_sym = str(ord_item.get("symbol") or "XAUUSD").upper()
+                o_forex = ("EUR" in o_sym or "GBP" in o_sym or ("USD" in o_sym and "XAU" not in o_sym and "BTC" not in o_sym))
+                o_digits = int(ord_item.get("pip_digits") or (5 if o_forex else 2))
+                o_eps = 0.00005 if o_forex else 0.05
+                o_side = str(ord_item.get("side") or "").upper()
+
+                open_px = float(pos.get("open_price") or 0.0)
                 if ord_item.get("status") == "PENDING":
                     ord_item["status"] = "FILLED"
                     ord_item["filled_ts"] = now_ts
-                    open_px = float(pos.get("open_price") or 0.0)
                     if open_px > 0.0:
-                        ord_item["entry_mt5"] = open_px
-                        ord_item["filled_price"] = open_px
+                        ord_item["entry_mt5"] = round(open_px, o_digits)
+                        ord_item["filled_price"] = round(open_px, o_digits)
+                        ord_item["mt5_real_open_price"] = round(open_px, o_digits)
+                        self._recompute_order_anchors(ord_item)
                     changed = True
-                pos_vol = float(pos.get("volume") or pos.get("lot") or 0.0)
+                elif open_px > 0.0:
+                    ord_item["mt5_real_open_price"] = round(open_px, o_digits)
+                    if abs(open_px - float(ord_item.get("filled_price") or ord_item.get("entry_mt5") or 0.0)) > o_eps:
+                        ord_item["entry_mt5"] = round(open_px, o_digits)
+                        ord_item["filled_price"] = round(open_px, o_digits)
+                        self._recompute_order_anchors(ord_item)
+                        changed = True
+
+                # Capture real MT5 net floating PnL (already includes live broker spread + swap!)
+                if pos.get("profit") is not None:
+                    real_p = round(float(pos["profit"]), 2)
+                    ord_item["mt5_real_pnl_usd"] = real_p
+                    ord_item["mt5_real_pnl_ts"] = now_ts
+                    ord_item["floating_pnl_usd"] = real_p
+                    risk_u = max(1.0, float(ord_item.get("actual_risk_usd") or 50.0))
+                    ord_item["floating_pnl_r"] = round(real_p / risk_u, 2)
+                    ord_item["highest_pnl_usd"] = max(float(ord_item.get("highest_pnl_usd") or real_p), real_p)
+                    ord_item["highest_pnl_r"] = max(float(ord_item.get("highest_pnl_r") or ord_item["floating_pnl_r"]), ord_item["floating_pnl_r"])
+
+                pos_vol = float(pos.get("lots") or pos.get("volume") or pos.get("lot") or 0.0)
                 if pos_vol > 0.0 and abs(pos_vol - float(ord_item.get("lot_size") or 0.0)) > 0.005:
                     ord_item["lot_size"] = round(pos_vol, 2)
                     changed = True
+
                 pos_sl = float(pos.get("sl") or 0.0)
-                if pos_sl > 0.0 and abs(pos_sl - float(ord_item.get("stop_mt5") or 0.0)) > 0.05:
-                    ord_item["stop_mt5"] = round(pos_sl, 2)
-                    changed = True
+                if pos_sl > 0.0:
+                    pos_sl_r = round(pos_sl, o_digits)
+                    ord_item["mt5_real_sl"] = pos_sl_r
+                    # If MT5 EA moved SL even tighter (via Local Tick BE/Trailing), adopt it as desired_stop_mt5 too!
+                    des_sl = float(ord_item.get("desired_stop_mt5") or 0.0)
+                    ea_is_tighter = (
+                        des_sl <= 0.0
+                        or (o_side == "BUY" and pos_sl_r > des_sl + o_eps)
+                        or (o_side == "SELL" and pos_sl_r < des_sl - o_eps)
+                    )
+                    if ea_is_tighter:
+                        ord_item["desired_stop_mt5"] = pos_sl_r
+                    if abs(pos_sl_r - float(ord_item.get("stop_mt5") or 0.0)) > o_eps:
+                        ord_item["stop_mt5"] = pos_sl_r
+                        changed = True
+
                 pos_tp = float(pos.get("tp") or 0.0)
-                if pos_tp > 0.0 and abs(pos_tp - float(ord_item.get("target_mt5") or 0.0)) > 0.05:
-                    ord_item["target_mt5"] = round(pos_tp, 2)
-                    changed = True
+                if pos_tp > 0.0:
+                    pos_tp_r = round(pos_tp, o_digits)
+                    ord_item["mt5_real_tp"] = pos_tp_r
+                    if not ord_item.get("desired_target_mt5"):
+                        ord_item["desired_target_mt5"] = pos_tp_r
+                    if not ord_item.get("initial_target_mt5"):
+                        ord_item["initial_target_mt5"] = pos_tp_r
+                        self._recompute_order_anchors(ord_item)
+                    if abs(pos_tp_r - float(ord_item.get("target_mt5") or 0.0)) > o_eps:
+                        ord_item["target_mt5"] = pos_tp_r
+                        changed = True
             elif bt in pend_by_ticket:
                 ord_item["reconcile_miss_count"] = 0
             else:
@@ -2157,8 +3365,39 @@ class OrderLifecycleManager:
                             )
                         changed = True
 
+        # Auto-Adopt any open MT5 positions & pending orders NOT yet tracked by KAIROS (e.g. opened manually on MT5!)
+        if adopt_external:
+            tracked_tickets = {
+                str(o.get("broker_ticket") or "").strip()
+                for o in self.active_orders
+                if o.get("broker_ticket")
+            }
+            for tk, pos in pos_by_ticket.items():
+                if tk not in tracked_tickets:
+                    adopted = self._adopt_mt5_position(pos, now_ts, expected_symbol=expected_symbol)
+                    if adopted:
+                        self.active_orders.append(adopted)
+                        tracked_tickets.add(tk)
+                        changed = True
+                        reconcile_event = {
+                            "type": "MT5_ORDER_ADOPTED",
+                            "order_id": adopted["order_id"],
+                            "broker_ticket": adopted["broker_ticket"],
+                            "side": adopted["side"],
+                            "message": adopted["management_note_th"],
+                        }
+            for tk, po in pend_by_ticket.items():
+                if tk not in tracked_tickets:
+                    adopted_p = self._adopt_mt5_pending(po, now_ts, expected_symbol=expected_symbol)
+                    if adopted_p:
+                        self.active_orders.append(adopted_p)
+                        tracked_tickets.add(tk)
+                        changed = True
+
         if changed:
             self._sync_primary()
+            if reconcile_event:
+                self.last_event = reconcile_event
             self.save_to_disk()
         return reconcile_event
 
@@ -2195,6 +3434,11 @@ class OrderLifecycleManager:
                 if open_px > 0.0:
                     ord_item["entry_mt5"] = open_px
                     ord_item["filled_price"] = open_px
+                    ord_item["mt5_real_open_price"] = open_px
+                    self._recompute_order_anchors(ord_item)
+                if pos.get("profit") is not None:
+                    ord_item["mt5_real_pnl_usd"] = round(float(pos["profit"]), 2)
+                    ord_item["mt5_real_pnl_ts"] = int(time.time())
                 synced.append(bt)
             elif bt and bt in mt5_pend_tickets:
                 ord_item["status"] = "PENDING"
@@ -2202,7 +3446,10 @@ class OrderLifecycleManager:
                 synced.append(bt)
             else:
                 # Unmatched in MT5 -> Purge immediately!
-                if ord_item.get("status") == "PENDING":
+                if not self._has_valid_broker_ticket(ord_item):
+                    if oid:
+                        self.purge_unexecuted_order(oid, reason="MANUAL_SYNC_PURGE")
+                elif ord_item.get("status") == "PENDING":
                     self.cancel_active_order(reason="MANUAL_SYNC_PURGE", order_id=oid)
                 else:
                     self.close_order_by_id(
